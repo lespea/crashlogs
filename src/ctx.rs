@@ -1523,7 +1523,42 @@ pub(crate) mod tests {
     use super::*;
     use crate::target::Target;
 
+    /// Name prefixes of the temp dirs the unit tests create (never a real run's staging,
+    /// which is `crashlogs-<digits>`).
+    const TEST_DIR_PREFIXES: &[&str] = &[
+        "crashlogs-test-",
+        "crashlogs-files-",
+        "crashlogs-evt-",
+        "crashlogs-boot-",
+        "crashlogs-target-test-",
+    ];
+
+    /// Tests run in parallel and some leave their dirs behind (detached threads, panics), so
+    /// once per test process delete test dirs older than an hour from %TEMP%.
+    fn prune_old_test_dirs() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let Ok(rd) = fs::read_dir(std::env::temp_dir()) else {
+                return;
+            };
+            let hour = std::time::Duration::from_secs(3600);
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let old = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > hour);
+                if old && TEST_DIR_PREFIXES.iter().any(|p| name.starts_with(p)) {
+                    let _ = fs::remove_dir_all(e.path());
+                }
+            }
+        });
+    }
+
     pub(crate) fn test_ctx(name: &str) -> Ctx {
+        prune_old_test_dirs();
         let staging = std::env::temp_dir().join(format!(
             "crashlogs-test-{name}-{}-{}",
             std::process::id(),
