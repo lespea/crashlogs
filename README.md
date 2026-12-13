@@ -32,11 +32,26 @@ keeps crashing. It only reads from your PC: it doesn't change any settings or fi
    choose **Turn off your PC**. If the stick is formatted FAT32, a big archive is split into
    several files (`...-part2.tar.zst`, `...-part3.tar.zst`, ...): send all of them.
 
+## Optional: record temperatures until the next crash (HWiNFO)
+
+If the PC crashes while gaming, a sensor log from right before the crash helps a lot.
+`crashlogs.exe` picks it up automatically.
+
+1. Download and install **HWiNFO64** (free) from https://www.hwinfo.com/download/.
+2. Start it and choose **Sensors-only**, then click **Start**.
+3. In the sensors window, click the **logging** button at the bottom (the green sheet with
+   a "+", "Start Logging") and save the file to your **Desktop** (keep the suggested name).
+4. Leave HWiNFO running while you play, until the next crash.
+5. After the PC is back up, run `crashlogs.exe` as usual. It finds the newest HWiNFO log on the
+   Desktop, Downloads or Documents (or next to `crashlogs.exe`) and adds it to the archive.
+
 ## What it collects
 
 Windows event logs (last 30 days), crash dumps and error reports, Startup Repair logs, boot
 configuration, hardware, driver and disk-health information, installed programs, and Windows
-setup/update logs. The `SUMMARY.txt` inside the archive lists what it found.
+setup/update logs, the memory modules' configured speed and voltage (SMBIOS), CPU clock/load
+samples taken every 2 s while it runs, and HWiNFO sensor logs if there are any. The
+`SUMMARY.txt` inside the archive lists what it found. No driver is installed.
 
 Disk health includes the drives' own SMART data, read directly like CrystalDiskInfo does
 (NVMe health log; SATA SMART attributes), also from WinRE. Disks behind USB adapters or RAID /

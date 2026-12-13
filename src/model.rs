@@ -238,6 +238,28 @@ pub const SMART_JSON: &str = "system/smart.json";
 /// contract: sysinfo.rs. `system/cim/<Class>.json` (live only), see [`cim_path`].
 pub const CIM_DIR: &str = "system/cim";
 
+/// contract: main.rs via `sensors::Sampler` (scope [`SENSORS_SCOPE`]), both modes. CSV
+/// (UTF-8, `\n`), one row every 2 s while the collectors run: `time,t_ms,cpu_util_pct,
+/// cpu_perf_pct,effective_mhz,max_mhz,min_core_mhz,max_core_mhz,avail_mem_mb,commit_pct`
+/// then `thermal_<zone>_c` per ACPI thermal zone; empty cell = source unavailable.
+pub const SENSORS_CSV: &str = "system/sensors.csv";
+/// contract: main.rs. `sensors::SamplerSummary` as pretty JSON (written when the sampler
+/// stops, right after the collectors finished).
+pub const SENSORS_SUMMARY_JSON: &str = "system/sensors_summary.json";
+/// Manifest/log scope (and manifest collector name) of the background sensor sampler.
+pub const SENSORS_SCOPE: &str = "Sensors (background sampler)";
+/// contract: collectors/smbios.rs, both modes (same hardware). `collectors::smbios::SmbiosInfo`
+/// as pretty JSON: BIOS (type 0), system (1), baseboard (2) and every memory device (17) of
+/// the raw SMBIOS table (`GetSystemFirmwareTable('RSMB')`).
+pub const SMBIOS_MEMORY_JSON: &str = "system/smbios_memory.json";
+/// contract: collectors/hwinfo.rs. HWiNFO sensor-log CSVs the user saved (exe dir, profiles'
+/// Desktop/Downloads/Documents, HWiNFO's install dir): newest 3 within `--days`, each the
+/// last 64 MB (`<name>.header.csv` holds the header line when the copy was cut).
+pub const HWINFO_DIR: &str = "logs/hwinfo";
+/// contract: collectors/hwinfo.rs. `collectors::hwinfo::HwinfoSummary` as pretty JSON;
+/// written even when no log was found (`files` empty).
+pub const HWINFO_SUMMARY_JSON: &str = "system/hwinfo_summary.json";
+
 /// CIM classes sysinfo.rs queries (file name = class name). Content of each file is the
 /// JSON array produced by `Ctx::powershell_json` (always an array, `-Depth 4`).
 /// `Win32_PnPEntity` only holds devices with `ConfigManagerErrorCode != 0`.
@@ -608,6 +630,9 @@ mod tests {
             "events/key_events.txt",
             "system/cim/Win32_BIOS.json",
             "system/services.json",
+            "system/sensors_summary.json",
+            "system/smbios_memory.json",
+            "system/hwinfo_summary.json",
             "system/hotfixes.json.error.txt",
             "system/verifier.txt",
             "registry/CrashControl.json",
@@ -622,6 +647,8 @@ mod tests {
         for no in [
             "events/raw/System.evtx",
             "system/msinfo32.nfo",
+            "system/sensors.csv",
+            "logs/hwinfo/HWiNFO64.CSV",
             "system/sub/x.json",
             "registry/Run.reg",
             "dumps/minidump/a.dmp",

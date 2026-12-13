@@ -24,6 +24,7 @@ use crashlogs::model::{
     Options, RunInfo, SUMMARY_JSON, SUMMARY_TXT, StagingInfo, Status, Totals,
 };
 use crashlogs::runner::{self, CollectorReport};
+use crashlogs::sensors::Sampler;
 use crashlogs::target::{self, Detection, StagingCandidate};
 use crashlogs::{analysis, collectors};
 use crashlogs::{errln, outln};
@@ -33,6 +34,8 @@ const ANALYSIS_BUDGET: Duration = Duration::from_secs(180);
 /// How long timed-out collectors get to return after `cancel()` before their files are
 /// archived as they are.
 const DETACH_GRACE: Duration = Duration::from_secs(5);
+/// Row interval of `system/sensors.csv`.
+const SENSOR_INTERVAL: Duration = Duration::from_secs(2);
 
 fn main() -> ExitCode {
     runner::install_panic_hook();
@@ -253,8 +256,11 @@ fn collect(cli: &Cli) -> (ExitCode, Option<Detection>) {
             None => held.push(batch),
         }
     };
+    let sensors = start_sensors(&ctx);
     let (mut entries, detached) =
         runner::run_streaming(&ctx, collectors::all(), cli.jobs as usize, &mut on_done);
+    // Appended last, so the indices `detached` uses stay valid.
+    entries.push(stop_sensors(&ctx, sensors, &mut on_done));
     runner::fill_files(&ctx, &mut entries);
 
     let mut manifest = Manifest {
@@ -469,6 +475,98 @@ fn collect(cli: &Cli) -> (ExitCode, Option<Detection>) {
             (ExitCode::FAILURE, Some(det))
         }
     }
+}
+
+/// Start the background sensor sampler (both modes; every source is optional) writing
+/// `system/sensors.csv` under its own scope.
+fn start_sensors(ctx: &Ctx) -> Result<(Sampler, Instant), String> {
+    let sctx = ctx.scoped(model::SENSORS_SCOPE);
+    let res = sctx
+        .path(model::SENSORS_CSV)
+        .map_err(|e| format!("{e:#}"))
+        .and_then(|p| Sampler::start(&p, SENSOR_INTERVAL).map_err(|e| e.to_string()));
+    match res {
+        Ok(s) => {
+            sctx.log(format!("started, every {}s", SENSOR_INTERVAL.as_secs()));
+            Ok((s, Instant::now()))
+        }
+        Err(e) => {
+            sctx.log(format!("could not start: {e}"));
+            Err(e)
+        }
+    }
+}
+
+/// Stop the sampler, write `system/sensors_summary.json`, hand both files to the archive
+/// writer and return the sampler's manifest entry.
+fn stop_sensors(
+    ctx: &Ctx,
+    started: Result<(Sampler, Instant), String>,
+    on_done: runner::OnDone<'_>,
+) -> CollectorEntry {
+    let name = model::SENSORS_SCOPE;
+    let sctx = ctx.scoped(name);
+    let mut e = CollectorEntry {
+        name: name.into(),
+        status: Status::Ok,
+        duration_ms: 0,
+        notes: Vec::new(),
+        warnings: Vec::new(),
+        error: None,
+        files: Vec::new(),
+    };
+    match started {
+        Ok((sampler, t)) => {
+            let sum = sampler.stop();
+            e.duration_ms = t.elapsed().as_millis() as u64;
+            let mhz = match (sum.min_effective_mhz, sum.max_effective_mhz) {
+                (Some(lo), Some(hi)) => format!(", effective CPU clock {lo:.0}-{hi:.0} MHz"),
+                _ => String::new(),
+            };
+            let temp = sum
+                .max_thermal_c
+                .map(|t| format!(", max thermal zone {t:.0} C"))
+                .unwrap_or_default();
+            e.notes.push(format!(
+                "{} samples every {}s (sources: {}){mhz}{temp}",
+                sum.samples,
+                SENSOR_INTERVAL.as_secs(),
+                if sum.sources.is_empty() {
+                    "none".to_string()
+                } else {
+                    sum.sources.join(", ")
+                }
+            ));
+            // Missing sources are expected (WinPE, VMs): notes, not warnings.
+            e.notes.extend(sum.errors.iter().cloned());
+            if let Err(err) = sctx.write_json(model::SENSORS_SUMMARY_JSON, &sum) {
+                e.warnings.push(format!("{err:#}"));
+            }
+            if sum.samples == 0 {
+                e.warnings.push("no samples taken".into());
+            }
+        }
+        Err(why) => {
+            e.status = Status::Fail;
+            e.error = Some(why);
+        }
+    }
+    if e.status == Status::Ok && !e.warnings.is_empty() {
+        e.status = Status::Warn;
+    }
+    let secs = e.duration_ms as f64 / 1000.0;
+    match e.status {
+        Status::Ok => outln!("[ok] {name} ({secs:.1}s)"),
+        Status::Warn => outln!("[warn] {name} ({secs:.1}s): {}", e.warnings[0]),
+        _ => outln!("[fail] {name}: {}", e.error.as_deref().unwrap_or("")),
+    }
+    sctx.log(format!(
+        "{:?}; error={:?}; warnings={:?}; notes={:?}",
+        e.status, e.error, e.warnings, e.notes
+    ));
+    e.files = ctx.hand_off(name);
+    on_done(&e, true);
+    e
 }
 
 fn spawn_writer(ctx: &Ctx, dest: &Path, opts: &WriterOptions) -> anyhow::Result<ArchiveWriter> {

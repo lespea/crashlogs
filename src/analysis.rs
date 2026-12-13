@@ -23,8 +23,11 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
+use crate::collectors::hwinfo::HwinfoSummary;
+use crate::collectors::smbios::{MemoryDevice, SmbiosInfo, volts};
 use crate::ctx::{Ctx, decode_text};
 use crate::model::{self, Manifest, SUMMARY_JSON, SUMMARY_TXT, Status as CollectorStatus};
+use crate::sensors::SamplerSummary;
 
 pub use crate::model::{
     REAGENT_XML, REG_COMPUTER_NAME_JSON, SRT_SESSIONS_JSON, WER_INVENTORY_JSON,
@@ -679,6 +682,12 @@ pub struct Inputs {
     pub target_free: Option<(u64, u64)>,
     /// Computer name of the target install (registry/ComputerName.json), useful offline.
     pub target_host: Option<String>,
+    /// system/smbios_memory.json (DIMM speeds and voltages from the raw SMBIOS table).
+    pub smbios: In<SmbiosInfo>,
+    /// system/hwinfo_summary.json (HWiNFO sensor logs the user saved).
+    pub hwinfo: In<HwinfoSummary>,
+    /// system/sensors_summary.json (background sampler during collection).
+    pub sensors: In<SamplerSummary>,
 }
 
 type Reader<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
@@ -750,6 +759,12 @@ impl Loader<'_> {
                 kind_of(&other)
             )),
         }
+    }
+
+    /// A JSON file deserialized as `T` (both modes).
+    fn parsed<T: DeserializeOwned>(&self, rel: &str) -> In<T> {
+        serde_json::from_value(self.json(rel, false)?)
+            .map_err(|e| format!("{rel} has an unexpected shape: {e}"))
     }
 
     fn typed<T: DeserializeOwned>(&self, rel: &str, live_only: bool) -> In<Vec<T>> {
@@ -846,6 +861,9 @@ impl Inputs {
             reagent_xml: ld.text(REAGENT_XML, false),
             device_installs,
             target_free: None,
+            smbios: ld.parsed(model::SMBIOS_MEMORY_JSON),
+            hwinfo: ld.parsed(model::HWINFO_SUMMARY_JSON),
+            sensors: ld.parsed(model::SENSORS_SUMMARY_JSON),
             env: env.clone(),
         }
     }
@@ -2011,6 +2029,7 @@ pub fn analyze(i: &Inputs) -> Summary {
                 ("hw.disk_events", check_disk_events),
                 ("hw.memory_diagnostic", check_memdiag),
                 ("hw.thermal", check_thermal),
+                ("hw.hwinfo", check_hwinfo),
             ],
         ),
         (
@@ -3549,12 +3568,15 @@ fn check_thermal(i: &Inputs, f: &Facts) -> CheckResult {
             ))
         })
         .collect();
+    let sampled = sensors_line(i);
     if i.events.is_err() && zones.is_empty() {
-        return CheckResult::unknown(
+        let mut r = CheckResult::unknown(
             ID,
             "Thermal events/temperatures not available",
             i.events.clone().err().unwrap_or_default(),
         );
+        r.evidence.extend(sampled);
+        return r;
     }
     let severe: Vec<&Tev> = f
         .thermal
@@ -3598,6 +3620,150 @@ fn check_thermal(i: &Inputs, f: &Facts) -> CheckResult {
             z.join(", ")
         ));
     }
+    if let Ok(s) = &i.sensors
+        && s.max_thermal_c.is_some_and(|t| t >= 90.0)
+    {
+        r.raise(CheckStatus::Warn);
+    }
+    r.evidence.extend(sampled);
+    r
+}
+
+/// One line about the background sampler (CPU clock, load, thermal zones while collecting).
+fn sensors_line(i: &Inputs) -> Option<String> {
+    let s = i.sensors.as_ref().ok().filter(|s| s.samples > 0)?;
+    let mut parts = Vec::new();
+    if let (Some(lo), Some(hi)) = (s.min_effective_mhz, s.max_effective_mhz) {
+        parts.push(format!(
+            "CPU effective clock {lo:.0}-{hi:.0} MHz{}",
+            s.rated_mhz
+                .map(|r| format!(" (rated {r} MHz)"))
+                .unwrap_or_default()
+        ));
+    }
+    if let Some(u) = s.max_cpu_util_pct {
+        parts.push(format!("load max {u:.0}%"));
+    }
+    let zones: Vec<String> = s
+        .thermal_zones
+        .iter()
+        .map(|z| {
+            let name = basename(&z.name);
+            match &z.note {
+                Some(n) if !z.plausible => format!("{name} {:.0} C [{n}]", z.max_c),
+                _ => format!("{name} max {:.0} C", z.max_c),
+            }
+        })
+        .collect();
+    if !zones.is_empty() {
+        parts.push(format!("thermal zones: {}", zones.join(", ")));
+    }
+    Some(format!(
+        "During collection ({} samples over {:.0}s): {}",
+        s.samples,
+        s.duration_ms as f64 / 1000.0,
+        if parts.is_empty() {
+            "no sensor data".to_string()
+        } else {
+            parts.join("; ")
+        }
+    ))
+}
+
+/// WHEA errors counted in the HWiNFO logs (highest "Total Errors" value).
+fn hwinfo_whea(i: &Inputs) -> usize {
+    i.hwinfo.as_ref().map_or(0, |s| {
+        s.files
+            .iter()
+            .filter_map(|f| f.whea_errors)
+            .fold(0.0f64, f64::max) as usize
+    })
+}
+
+fn check_hwinfo(i: &Inputs, _f: &Facts) -> CheckResult {
+    const ID: &str = "hw.hwinfo";
+    const HINT: &str = "optional: run HWiNFO64 sensors-only with logging while gaming";
+    let s = match &i.hwinfo {
+        Ok(s) => s,
+        Err(e) => return CheckResult::unknown(ID, "HWiNFO log search did not run", e.clone()),
+    };
+    if s.files.is_empty() {
+        let mut r = CheckResult::new(ID, CheckStatus::Ok, format!("No HWiNFO log found ({HINT})"));
+        for sk in s.skipped.iter().take(3) {
+            r.push(format!("{} ({}): {}", sk.source, sk.modified, sk.why));
+        }
+        return r;
+    }
+    let mut r = CheckResult::new(ID, CheckStatus::Ok, "");
+    let mut cpu_max: Option<f64> = None;
+    for f in &s.files {
+        r.push(format!(
+            "{}: {} rows, {} -> {} (the last row is the moment before a crash if logging ran until it){}",
+            basename(&f.source),
+            f.rows,
+            f.first_row.as_deref().unwrap_or("?"),
+            f.last_row.as_deref().unwrap_or("?"),
+            if f.truncated { "; last 64 MB only" } else { "" }
+        ));
+        if let Some(t) = f.cpu_temp_max_c {
+            cpu_max = Some(cpu_max.map_or(t, |m| m.max(t)));
+            r.push(format!(
+                "  CPU max {t:.1} C ({})",
+                f.cpu_temp_column.as_deref().unwrap_or("?")
+            ));
+        }
+        if let Some(t) = f.gpu_temp_max_c {
+            r.push(format!(
+                "  GPU max {t:.1} C ({})",
+                f.gpu_temp_column.as_deref().unwrap_or("?")
+            ));
+        }
+        for v in f.voltages.iter().take(8) {
+            r.push(format!(
+                "  {}{}: {:.3}-{:.3} V, last {:.3} V",
+                v.column,
+                v.sensor
+                    .as_deref()
+                    .map(|s| format!(" [{s}]"))
+                    .unwrap_or_default(),
+                v.min,
+                v.max,
+                v.last
+            ));
+        }
+        if let Some(w) = f.whea_errors {
+            r.push(format!(
+                "  WHEA errors: {w:.0} ({})",
+                f.whea_column.as_deref().unwrap_or("?")
+            ));
+        }
+        if !f.note.is_empty() {
+            r.push(format!("  note: {}", f.note));
+        }
+    }
+    let whea = hwinfo_whea(i);
+    let mut issues = Vec::new();
+    if whea > 0 {
+        r.raise(CheckStatus::Bad);
+        issues.push(format!(
+            "{whea} WHEA hardware error(s) logged (CPU/RAM instability: test with XMP/EXPO and PBO off)"
+        ));
+    }
+    if let Some(t) = cpu_max.filter(|t| *t >= 95.0) {
+        r.raise(CheckStatus::Warn);
+        issues.push(format!(
+            "CPU reached {t:.0} C (check cooler, paste, fan curve)"
+        ));
+    }
+    r.title = if issues.is_empty() {
+        format!(
+            "{} HWiNFO log(s): CPU max {}, no WHEA errors",
+            s.files.len(),
+            cpu_max.map_or("?".into(), |t| format!("{t:.0} C"))
+        )
+    } else {
+        format!("HWiNFO log: {}", issues.join("; "))
+    };
     r
 }
 
@@ -4747,6 +4913,95 @@ fn jedec_max(mem_type: Option<u64>) -> Option<(u64, &'static str)> {
     }
 }
 
+/// JEDEC module voltage (mV) per SMBIOS memory type (desktop types only).
+fn jedec_voltage(mem_type: Option<u64>) -> Option<(u64, &'static str)> {
+    match mem_type? {
+        24 => Some((1500, "DDR3")),
+        26 => Some((1200, "DDR4")),
+        34 => Some((1100, "DDR5")),
+        _ => None,
+    }
+}
+
+/// Populated SMBIOS memory devices as `Win32_PhysicalMemory`-like rows (same keys and
+/// units: Capacity in bytes, speeds in MT/s, ConfiguredVoltage in mV).
+fn smbios_rows(s: &SmbiosInfo) -> Vec<Value> {
+    s.memory_devices
+        .iter()
+        .filter(|d| d.populated)
+        .map(|d| {
+            serde_json::json!({
+                "DeviceLocator": d.locator,
+                "BankLabel": d.bank_locator,
+                "Capacity": d.size_mb.map(|m| m.saturating_mul(1 << 20)),
+                "Manufacturer": d.manufacturer,
+                "PartNumber": d.part_number,
+                "Speed": d.speed_mts,
+                "ConfiguredClockSpeed": d.configured_speed_mts,
+                "SMBIOSMemoryType": d.memory_type_code,
+                "ConfiguredVoltage": d.configured_voltage_mv,
+            })
+        })
+        .collect()
+}
+
+/// Module rows: CIM `Win32_PhysicalMemory`, else (offline, CIM failed) the SMBIOS table.
+/// Returns the rows and their source name.
+fn memory_rows(i: &Inputs) -> Result<(Vec<Value>, &'static str), String> {
+    let cim_err = match i.cim("Win32_PhysicalMemory") {
+        Ok(r) if !r.is_empty() => return Ok((r.to_vec(), "CIM")),
+        Ok(_) => "Win32_PhysicalMemory is empty".to_string(),
+        Err(e) => e,
+    };
+    match &i.smbios {
+        Ok(s) if s.memory_devices.iter().any(|d| d.populated) => Ok((smbios_rows(s), "SMBIOS")),
+        _ => Err(cim_err),
+    }
+}
+
+/// [`ram_info`] of the module rows, with the SMBIOS table's overclock evidence (it has the
+/// configured voltage) when CIM shows none.
+fn ram_overall(i: &Inputs) -> RamInfo {
+    let mut info = memory_rows(i)
+        .map(|(rows, _)| ram_info(&rows))
+        .unwrap_or_default();
+    if info.xmp.is_none()
+        && let Ok(s) = &i.smbios
+    {
+        info.xmp = ram_info(&smbios_rows(s)).xmp;
+    }
+    info
+}
+
+/// `DIMM_A1 (P0 CHANNEL A): configured 6200 MT/s @ 1.35 V (rated 5200)` for a module that runs above its
+/// rating, above the JEDEC maximum speed for its type, or above the JEDEC voltage.
+fn dimm_overclock_line(d: &MemoryDevice) -> Option<String> {
+    let ty = Some(u64::from(d.memory_type_code));
+    let conf = d.configured_speed_mts.map(u64::from);
+    let over_rating = matches!((conf, d.speed_mts), (Some(c), Some(s)) if c > u64::from(s));
+    let over_jedec = matches!((conf, jedec_max(ty)), (Some(c), Some((m, _))) if c > m);
+    let over_volt = matches!(
+        (d.configured_voltage_mv, jedec_voltage(ty)),
+        (Some(v), Some((n, _))) if u64::from(v) > n + 10
+    );
+    if !(over_rating || over_jedec || over_volt) {
+        return None;
+    }
+    let label = d.label();
+    Some(format!(
+        "{label}: configured {} MT/s{} (rated {}{})",
+        conf.map_or("?".into(), |c| c.to_string()),
+        d.configured_voltage_mv
+            .map(|v| format!(" @ {}", volts(v)))
+            .unwrap_or_default(),
+        d.speed_mts.map_or("?".into(), |s| s.to_string()),
+        jedec_voltage(ty)
+            .filter(|_| over_volt)
+            .map(|(n, name)| format!("; {name} JEDEC {}", volts(n as u16)))
+            .unwrap_or_default()
+    ))
+}
+
 fn ram_info(rows: &[Value]) -> RamInfo {
     let mut info = RamInfo {
         modules: rows.len(),
@@ -4779,10 +5034,23 @@ fn ram_info(rows: &[Value]) -> RamInfo {
     // XMP on). A high *rating* alone (an XMP kit running at JEDEC speed) is not an overclock.
     for m in rows {
         let speed = gu(m, "Speed").filter(|s| *s > 0);
+        let ty = gu(m, "SMBIOSMemoryType");
+        // Weakest signal, overridden by the speed ones below: the firmware runs the module
+        // above the JEDEC voltage (EXPO/XMP raise it, e.g. DDR5 1.35 V instead of 1.1 V).
+        if info.xmp.is_none()
+            && let Some(mv) = gu(m, "ConfiguredVoltage")
+            && let Some((nominal, name)) = jedec_voltage(ty)
+            && mv > nominal + 10
+        {
+            info.xmp = Some(format!(
+                "{name} configured at {} (JEDEC {}): XMP/EXPO or manual overclock",
+                volts(mv as u16),
+                volts(nominal as u16)
+            ));
+        }
         let Some(conf) = gu(m, "ConfiguredClockSpeed").filter(|c| *c > 0) else {
             continue;
         };
-        let ty = gu(m, "SMBIOSMemoryType");
         if let Some(speed) = speed
             && conf > speed
         {
@@ -4802,18 +5070,15 @@ fn ram_info(rows: &[Value]) -> RamInfo {
 
 fn check_memory(i: &Inputs, _f: &Facts) -> CheckResult {
     const ID: &str = "memory.modules";
-    let rows = match i.cim("Win32_PhysicalMemory") {
+    let (rows, source) = match memory_rows(i) {
         Ok(r) => r,
+        Err(e) if e.ends_with("is empty") => {
+            return CheckResult::unknown(ID, "No memory modules reported", e);
+        }
         Err(e) => return CheckResult::unknown(ID, "Memory module info not available", e),
     };
-    if rows.is_empty() {
-        return CheckResult::unknown(
-            ID,
-            "No memory modules reported",
-            "Win32_PhysicalMemory is empty",
-        );
-    }
-    let info = ram_info(rows);
+    let rows = rows.as_slice();
+    let info = ram_overall(i);
     let total: u64 = sat_sum(rows.iter().filter_map(|m| gu(m, "Capacity")));
     let mut r = CheckResult::new(
         ID,
@@ -4833,6 +5098,17 @@ fn check_memory(i: &Inputs, _f: &Facts) -> CheckResult {
             gu(m, "ConfiguredClockSpeed").map_or("?".into(), |s| s.to_string()),
             gu(m, "SMBIOSMemoryType").map_or("?".into(), |s| s.to_string())
         ));
+    }
+    if source != "CIM" {
+        r.push(format!(
+            "(modules from {source}: Win32_PhysicalMemory not available)"
+        ));
+    }
+    // SMBIOS has the configured voltage, which CIM often leaves out.
+    if let Ok(s) = &i.smbios {
+        for line in s.memory_devices.iter().filter_map(dimm_overclock_line) {
+            r.push(line);
+        }
     }
     if !info.mixed.is_empty() {
         r.raise(CheckStatus::Warn);
@@ -5750,7 +6026,7 @@ pub fn suspects(i: &Inputs, f: &Facts) -> (Vec<Suspect>, Vec<String>) {
     let mut rules: Vec<Rule> = Vec::new();
 
     let whea_by = |ids: &[u32]| f.whea.iter().filter(|w| ids.contains(&w.id)).count();
-    let ram = ram_info(i.cim_rows("Win32_PhysicalMemory"));
+    let ram = ram_overall(i);
 
     // Hardware: CPU / RAM / PSU / overclock.
     let mut hw = Rule::new(
@@ -5775,6 +6051,7 @@ pub fn suspects(i: &Inputs, f: &Facts) -> (Vec<Suspect>, Vec<String>) {
     }
     hw.add(whea_by(&[19]), 1, 8, "WHEA 19 corrected CPU");
     hw.add(whea_by(&[17]), 1, 4, "WHEA 17 corrected PCIe");
+    hw.add(hwinfo_whea(i), 2, 8, "WHEA errors in HWiNFO log");
     let hwc = cat_count(Cat::Hw, true);
     if hwc > 0 {
         hw.add_codes(hwc, 4, 20, code_list(Cat::Hw));
@@ -8225,6 +8502,156 @@ mod tests {
             s.top_suspects.iter().all(|t| !t.evidence.contains("XMP")),
             "{:?}",
             s.top_suspects
+        );
+    }
+
+    /// SMBIOS: voltage/speed evidence lines, voltage-only EXPO detection, offline fallback.
+    #[test]
+    fn memory_smbios_evidence() {
+        let raw = crate::collectors::smbios::tests::sample_raw();
+        let info = crate::collectors::smbios::parse_raw_smbios(&raw).unwrap();
+        let smbios = serde_json::to_string(&info).unwrap();
+
+        // Offline: no CIM, the SMBIOS table alone gives the modules and the EXPO evidence.
+        let s = analyze(&load(&[(model::SMBIOS_MEMORY_JSON, smbios.clone())], true));
+        let r = find(&s, "memory.modules");
+        assert_eq!(r.status, CheckStatus::Warn, "{r:?}");
+        assert!(r.title.starts_with("2 module(s), 48 GB"), "{}", r.title);
+        assert!(
+            r.evidence
+                .iter()
+                .any(|l| l
+                    == "DIMM_A1 (P0 CHANNEL A): configured 6200 MT/s @ 1.35 V (rated 5200; DDR5 JEDEC 1.1 V)"),
+            "{:?}",
+            r.evidence
+        );
+        assert!(r.evidence.iter().any(|l| l.contains("modules from SMBIOS")));
+
+        // CIM at stock speed but SMBIOS shows 1.35 V: voltage-only evidence counts.
+        let cim = serde_json::json!([{"DeviceLocator": "DIMM_A1", "Speed": 5200,
+            "ConfiguredClockSpeed": 5200, "SMBIOSMemoryType": 34, "Capacity": 17179869184u64}])
+        .to_string();
+        let mut stock = info.clone();
+        stock.memory_devices.truncate(1);
+        stock.memory_devices[0].configured_speed_mts = Some(5200);
+        let s = analyze(&load(
+            &[
+                ("system/cim/Win32_PhysicalMemory.json", cim.clone()),
+                (
+                    model::SMBIOS_MEMORY_JSON,
+                    serde_json::to_string(&stock).unwrap(),
+                ),
+            ],
+            false,
+        ));
+        let r = find(&s, "memory.modules");
+        assert_eq!(r.status, CheckStatus::Warn, "{r:?}");
+        assert!(
+            r.evidence
+                .iter()
+                .any(|l| l.contains("DDR5 configured at 1.35 V (JEDEC 1.1 V)"))
+        );
+
+        // Stock voltage and speed: no evidence, OK.
+        stock.memory_devices[0].configured_voltage_mv = Some(1100);
+        let s = analyze(&load(
+            &[
+                ("system/cim/Win32_PhysicalMemory.json", cim),
+                (
+                    model::SMBIOS_MEMORY_JSON,
+                    serde_json::to_string(&stock).unwrap(),
+                ),
+            ],
+            false,
+        ));
+        assert_eq!(find(&s, "memory.modules").status, CheckStatus::Ok);
+    }
+
+    #[test]
+    fn hwinfo_check() {
+        let none = serde_json::json!({"searched": ["C:\\Users\\bob\\Desktop"], "files": [], "skipped": []});
+        let s = analyze(&load(
+            &[(model::HWINFO_SUMMARY_JSON, none.to_string())],
+            false,
+        ));
+        let r = find(&s, "hw.hwinfo");
+        assert_eq!(r.status, CheckStatus::Ok);
+        assert!(r.title.contains("No HWiNFO log found"), "{}", r.title);
+
+        let file = |temp: f64, whea: Option<f64>| {
+            serde_json::json!({"files": [{
+                "source": "C:\\Users\\bob\\Desktop\\HWiNFO64.CSV", "rows": 1200,
+                "first_row": "13.12.2026 20:00:01.123", "last_row": "13.12.2026 20:40:01.123",
+                "cpu_temp_max_c": temp, "cpu_temp_column": "CPU (Tctl/Tdie) [°C]",
+                "whea_errors": whea, "whea_column": "Total Errors [#]",
+                "voltages": [{"column": "Vcore [V]", "min": 0.65, "max": 1.42, "last": 1.1}]
+            }]})
+            .to_string()
+        };
+        let s = analyze(&load(
+            &[(model::HWINFO_SUMMARY_JSON, file(80.0, Some(0.0)))],
+            false,
+        ));
+        let r = find(&s, "hw.hwinfo");
+        assert_eq!(r.status, CheckStatus::Ok, "{r:?}");
+        assert!(r.evidence.iter().any(|l| l.contains("20:40:01")));
+        assert!(
+            r.evidence
+                .iter()
+                .any(|l| l.contains("Vcore [V]: 0.650-1.420 V"))
+        );
+
+        let s = analyze(&load(
+            &[(model::HWINFO_SUMMARY_JSON, file(96.5, None))],
+            false,
+        ));
+        let r = find(&s, "hw.hwinfo");
+        assert_eq!(r.status, CheckStatus::Warn, "{r:?}");
+        assert!(
+            r.title.contains("97 C") || r.title.contains("96 C"),
+            "{}",
+            r.title
+        );
+
+        let s = analyze(&load(
+            &[(model::HWINFO_SUMMARY_JSON, file(70.0, Some(3.0)))],
+            false,
+        ));
+        let r = find(&s, "hw.hwinfo");
+        assert_eq!(r.status, CheckStatus::Bad, "{r:?}");
+        assert!(r.title.contains("3 WHEA"), "{}", r.title);
+
+        // Missing summary: the collector did not run.
+        let s = analyze(&load(&[], false));
+        assert_eq!(find(&s, "hw.hwinfo").status, CheckStatus::Unknown);
+    }
+
+    #[test]
+    fn sensors_line_in_thermal_check() {
+        let sum = serde_json::json!({"samples": 30, "duration_ms": 60000,
+        "min_effective_mhz": 2900.0, "max_effective_mhz": 5100.0, "rated_mhz": 4200,
+        "max_cpu_util_pct": 97.0, "max_thermal_c": 45.0,
+        "thermal_zones": [
+            {"name": "\\_TZ.TZ00", "min_c": 40.0, "max_c": 45.0, "samples": 30, "plausible": true},
+            {"name": "\\_TZ.TZ01", "min_c": 27.85, "max_c": 27.85, "samples": 30, "plausible": false,
+             "note": "implausible: constant 27.8 C (firmware placeholder, not a sensor)"}
+        ]});
+        let files = vec![
+            (model::KEY_EVENTS_JSONL, String::new()),
+            (model::SENSORS_SUMMARY_JSON, sum.to_string()),
+        ];
+        let s = analyze(&load(&files, false));
+        let r = find(&s, "hw.thermal");
+        assert_eq!(r.status, CheckStatus::Ok, "{r:?}");
+        let line = r
+            .evidence
+            .iter()
+            .find(|l| l.starts_with("During collection (30 samples over 60s)"))
+            .unwrap_or_else(|| panic!("{:?}", r.evidence));
+        assert!(line.contains("2900-5100 MHz (rated 4200 MHz)"), "{line}");
+        assert!(
+            line.contains("27 C [implausible") || line.contains("28 C [implausible"),
+            "{line}"
         );
     }
 
