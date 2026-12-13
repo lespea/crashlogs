@@ -5,11 +5,16 @@
 //! copy scoped to the collector's name: log lines are tagged with it and every path obtained
 //! through [`Ctx::path`] / [`Ctx::dir`] (and therefore every helper below) is attributed to
 //! it in the manifest.
+//!
+//! Disk safety: once a scope is handed off to the archive writer ([`Ctx::hand_off`]) or the
+//! whole staging is sealed ([`Ctx::seal_all`]), writes are refused; copies run in chunks
+//! that stop on cancel/seal and respect a staging byte budget plus a free-space reserve.
+//! [`Ctx::scratch_dir`] gives temp dirs outside staging (never archived).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Deref;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
@@ -65,6 +70,88 @@ struct Inner {
     /// scope → archive-relative paths handed out by `path()` (files) / `dir()` (ending in `/`).
     outputs: Mutex<BTreeMap<String, BTreeSet<String>>>,
     cancelled: AtomicBool,
+    /// Scopes whose files were handed to the archive writer: no more writes.
+    sealed: Mutex<HashSet<String>>,
+    /// Whole staging sealed (manifest written): no more writes from any scope.
+    sealed_all: AtomicBool,
+    /// scope → rel → bytes, as handed to the archive writer (the files may be gone since).
+    handed: Mutex<BTreeMap<String, BTreeMap<String, u64>>>,
+    /// rel → note for the manifest (`truncated: ...`, `possibly incomplete: ...`).
+    file_notes: Mutex<BTreeMap<String, String>>,
+    budget: Mutex<Budget>,
+}
+
+/// Staging byte accounting. Counts bytes written through the helpers (`copy_*`, `write_*`)
+/// that are still in staging; the archive writer reports deletions via
+/// [`Ctx::staging_removed`]. Files written by external tools into a `path()` are not counted
+/// (the free-space reserve check still protects the volume).
+#[derive(Debug)]
+struct Budget {
+    limit: u64,
+    reserve: u64,
+    used: u64,
+    peak: u64,
+    files: HashMap<String, u64>,
+}
+
+/// Default staging budget cap (min with 25% of the free space).
+pub const DEFAULT_STAGING_BUDGET: u64 = 4 * GB;
+/// Free space always left on the staging volume: min(1 GiB, 5% of the volume).
+pub const MAX_FREE_RESERVE: u64 = GB;
+/// Copy chunk size; cancellation and sealing are checked per chunk.
+pub const COPY_CHUNK: usize = 1 << 20;
+pub const GB: u64 = 1024 * 1024 * 1024;
+
+/// Error returned (inside `anyhow::Error`) when a copy is refused for lack of staging space.
+/// Its text starts with "skipped: staging budget exhausted". See [`is_budget_exhausted`].
+#[derive(Debug, Clone)]
+pub struct BudgetExhausted(pub String);
+
+impl std::fmt::Display for BudgetExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "skipped: staging budget exhausted ({})", self.0)
+    }
+}
+
+impl std::error::Error for BudgetExhausted {}
+
+/// Was this copy refused because the staging budget / free-space reserve is exhausted?
+pub fn is_budget_exhausted(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<BudgetExhausted>())
+}
+
+/// (free, total) bytes of the volume holding `path`.
+pub fn free_space(path: &Path) -> Option<(u64, u64)> {
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    use windows::core::HSTRING;
+    let mut free = 0u64;
+    let mut total = 0u64;
+    // SAFETY: the out-pointers reference live locals; the string outlives the call.
+    unsafe {
+        GetDiskFreeSpaceExW(
+            &HSTRING::from(path),
+            Some(&mut free),
+            Some(&mut total),
+            None,
+        )
+    }
+    .ok()?;
+    Some((free, total))
+}
+
+/// Human-readable size (`1.5 GiB`, `20.0 MiB`, `512 B`).
+pub fn human_bytes(b: u64) -> String {
+    const U: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
+    if b < 1024 {
+        return format!("{b} B");
+    }
+    let mut v = b as f64 / 1024.0;
+    let mut i = 0;
+    while v >= 1024.0 && i < U.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    format!("{v:.1} {}", U[i])
 }
 
 /// Shared context handed to every collector. `Send + Sync + Clone`.
@@ -102,6 +189,7 @@ impl Ctx {
             .append(true)
             .open(&log_path)
             .with_context(|| format!("creating {}", log_path.display()))?;
+        let (limit, reserve) = default_budget(&settings.staging);
         Ok(Ctx {
             inner: Arc::new(Inner {
                 settings,
@@ -109,6 +197,17 @@ impl Ctx {
                 log_lines: Mutex::new(Vec::new()),
                 outputs: Mutex::new(BTreeMap::new()),
                 cancelled: AtomicBool::new(false),
+                sealed: Mutex::new(HashSet::new()),
+                sealed_all: AtomicBool::new(false),
+                handed: Mutex::new(BTreeMap::new()),
+                file_notes: Mutex::new(BTreeMap::new()),
+                budget: Mutex::new(Budget {
+                    limit,
+                    reserve,
+                    used: 0,
+                    peak: 0,
+                    files: HashMap::new(),
+                }),
             }),
             scope: "main",
         })
@@ -162,12 +261,171 @@ impl Ctx {
         self.inner.cancelled.store(true, Ordering::Relaxed);
     }
 
+    // ---- sealing ---------------------------------------------------------------------------------
+
+    /// No more writes for `scope`: `path`/`dir`/`scratch_dir` return `Err` and running copies
+    /// stop at the next chunk. Used once a collector's files went to the archive writer.
+    pub fn seal_scope(&self, scope: &str) {
+        lock(&self.inner.sealed).insert(scope.to_string());
+    }
+
+    /// No more writes for any scope (after manifest.json is written).
+    pub fn seal_all(&self) {
+        self.inner.sealed_all.store(true, Ordering::Relaxed);
+    }
+
+    /// Is this Ctx's scope sealed (or the whole staging)?
+    pub fn is_sealed(&self) -> bool {
+        self.inner.sealed_all.load(Ordering::Relaxed)
+            || lock(&self.inner.sealed).contains(self.scope)
+    }
+
+    fn check_writable(&self) -> Result<()> {
+        if self.inner.sealed_all.load(Ordering::Relaxed) {
+            bail!(
+                "[{}] staging is sealed: the archive is being finalized, no more writes",
+                self.scope
+            );
+        }
+        if lock(&self.inner.sealed).contains(self.scope) {
+            bail!(
+                "[{}] this collector's files were already handed to the archive writer; no more writes",
+                self.scope
+            );
+        }
+        Ok(())
+    }
+
+    /// Seal `scope` and return its files (as [`Ctx::files_of`]), remembering them so that
+    /// `files_of` still lists them after the archive writer deleted them from staging.
+    pub fn hand_off(&self, scope: &str) -> Vec<FileEntry> {
+        self.seal_scope(scope);
+        let files = self.files_of(scope);
+        let mut handed = lock(&self.inner.handed);
+        let rec = handed.entry(scope.to_string()).or_default();
+        for f in &files {
+            rec.insert(f.path.clone(), f.bytes);
+        }
+        files
+    }
+
+    /// Attach a note to a staged file for the manifest (shown by `files_of`).
+    pub fn note_file(&self, rel: &str, note: impl Into<String>) {
+        lock(&self.inner.file_notes).insert(rel.to_string(), note.into());
+    }
+
+    // ---- staging budget ----------------------------------------------------------------------
+
+    /// Override the staging byte budget (`--max-bytes`).
+    pub fn set_staging_budget(&self, bytes: u64) {
+        lock(&self.inner.budget).limit = bytes;
+    }
+
+    /// Staging byte budget (bytes present in staging at once).
+    pub fn staging_budget(&self) -> u64 {
+        lock(&self.inner.budget).limit
+    }
+
+    /// Free space every copy leaves on the staging volume.
+    pub fn free_reserve(&self) -> u64 {
+        lock(&self.inner.budget).reserve
+    }
+
+    /// Budgeted bytes currently in staging, and the peak so far.
+    pub fn staged_bytes(&self) -> (u64, u64) {
+        let b = lock(&self.inner.budget);
+        (b.used, b.peak)
+    }
+
+    /// The archive writer deleted `rel` from staging: give its bytes back to the budget.
+    pub fn staging_removed(&self, rel: &str) {
+        let mut b = lock(&self.inner.budget);
+        if let Some(n) = b.files.remove(rel) {
+            b.used = b.used.saturating_sub(n);
+        }
+    }
+
+    /// Reserve `n` bytes for a copy, or explain why there is no room.
+    fn reserve_bytes(&self, n: u64) -> std::result::Result<(), BudgetExhausted> {
+        let reserve = lock(&self.inner.budget).reserve;
+        if let Some((free, _)) = free_space(&self.staging)
+            && free < n.saturating_add(reserve)
+        {
+            return Err(BudgetExhausted(format!(
+                "staging volume has {} free, {} needed plus a {} reserve",
+                human_bytes(free),
+                human_bytes(n),
+                human_bytes(reserve)
+            )));
+        }
+        let mut b = lock(&self.inner.budget);
+        if b.used.saturating_add(n) > b.limit {
+            return Err(BudgetExhausted(format!(
+                "{} needed, {} of the {} budget in use",
+                human_bytes(n),
+                human_bytes(b.used),
+                human_bytes(b.limit)
+            )));
+        }
+        b.used += n;
+        b.peak = b.peak.max(b.used);
+        Ok(())
+    }
+
+    /// Turn a reservation of `reserved` bytes into the real size of `rel` (0 = release only).
+    fn commit_bytes(&self, rel: Option<&str>, reserved: u64, actual: u64) {
+        let mut b = lock(&self.inner.budget);
+        b.used = b.used.saturating_sub(reserved);
+        if let Some(rel) = rel {
+            if let Some(old) = b.files.insert(rel.to_string(), actual) {
+                b.used = b.used.saturating_sub(old);
+            }
+            b.used += actual;
+        }
+        b.peak = b.peak.max(b.used);
+    }
+
+    // ---- scratch -------------------------------------------------------------------------------
+
+    /// Root of the per-run scratch area: `<staging>.scratch`, a SIBLING of staging (never
+    /// archived), removed by [`Ctx::remove_scratch`] at the end of the run.
+    pub fn scratch_root(&self) -> PathBuf {
+        let name = self
+            .staging
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "crashlogs".into());
+        self.staging.with_file_name(format!("{name}.scratch"))
+    }
+
+    /// A private scratch directory `<scratch_root>\<name>` (created), for temporary files that
+    /// must not end up in the archive (e.g. hive copies to load). Refused once sealed.
+    pub fn scratch_dir(&self, name: &str) -> Result<PathBuf> {
+        self.check_writable()?;
+        let rel = normalize_rel(name)?;
+        let p = self.scratch_root().join(rel.replace('/', "\\"));
+        fs::create_dir_all(&p).with_context(|| format!("creating {}", p.display()))?;
+        Ok(p)
+    }
+
+    /// Delete the scratch area (main, at the end). Best effort.
+    pub fn remove_scratch(&self) {
+        let root = self.scratch_root();
+        if root.exists()
+            && let Err(e) = fs::remove_dir_all(&root)
+        {
+            self.log(format!("could not remove scratch {}: {e}", root.display()));
+        }
+    }
+
     // ---- staging paths ------------------------------------------------------------------------
 
     /// Staging path for an archive-relative path like `events/raw/System.evtx`; creates the
     /// parent dirs and records the file as an output of this scope. `/` or `\` separators;
     /// `..`, absolute paths and characters invalid in file names are rejected/replaced.
+    /// `Err` once this scope is sealed (its files were handed to the archive writer).
     pub fn path(&self, rel: &str) -> Result<PathBuf> {
+        self.check_writable()?;
         let rel = normalize_rel(rel)?;
         let p = self.staging.join(rel.replace('/', "\\"));
         if let Some(parent) = p.parent() {
@@ -178,8 +436,10 @@ impl Ctx {
     }
 
     /// Like [`Ctx::path`] for a directory: creates it; every file later found below it is
-    /// attributed to this scope (for tools that write into a directory themselves).
+    /// attributed to this scope (for tools that write into a directory themselves), except
+    /// files another scope got through `path()`. Use a directory of your own.
     pub fn dir(&self, rel: &str) -> Result<PathBuf> {
+        self.check_writable()?;
         let rel = normalize_rel(rel)?;
         let p = self.staging.join(rel.replace('/', "\\"));
         fs::create_dir_all(&p).with_context(|| format!("creating {}", p.display()))?;
@@ -194,13 +454,27 @@ impl Ctx {
             .insert(rel);
     }
 
-    /// Files (with sizes) attributed to `scope` that exist in staging right now.
+    /// Files (with sizes) attributed to `scope`: those in staging right now plus those
+    /// already handed to the archive writer (and maybe deleted from staging since), with
+    /// their notes.
     pub fn files_of(&self, scope: &str) -> Vec<FileEntry> {
-        let recorded: Vec<String> = lock(&self.inner.outputs)
+        let (recorded, others): (Vec<String>, HashSet<String>) = {
+            let outputs = lock(&self.inner.outputs);
+            let recorded = outputs
+                .get(scope)
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default();
+            let others = outputs
+                .iter()
+                .filter(|(s, _)| s.as_str() != scope)
+                .flat_map(|(_, set)| set.iter().filter(|r| !r.ends_with('/')).cloned())
+                .collect();
+            (recorded, others)
+        };
+        let mut files: BTreeMap<String, u64> = lock(&self.inner.handed)
             .get(scope)
-            .map(|s| s.iter().cloned().collect())
+            .cloned()
             .unwrap_or_default();
-        let mut files = BTreeMap::new();
         for rel in recorded {
             let abs = self
                 .staging
@@ -208,7 +482,9 @@ impl Ctx {
             if rel.ends_with('/') {
                 for (r, bytes) in walk_files(&abs) {
                     let joined = format!("{}/{}", rel.trim_end_matches('/'), r);
-                    files.insert(joined, bytes);
+                    if !others.contains(&joined) {
+                        files.insert(joined, bytes);
+                    }
                 }
             } else if let Ok(m) = fs::metadata(&abs)
                 && m.is_file()
@@ -216,9 +492,14 @@ impl Ctx {
                 files.insert(rel, m.len());
             }
         }
+        let notes = lock(&self.inner.file_notes);
         files
             .into_iter()
-            .map(|(path, bytes)| FileEntry { path, bytes })
+            .map(|(path, bytes)| FileEntry {
+                note: notes.get(&path).cloned(),
+                path,
+                bytes,
+            })
             .collect()
     }
 
@@ -226,44 +507,67 @@ impl Ctx {
 
     /// Write `value` as pretty JSON (UTF-8, no BOM) to `rel`.
     pub fn write_json(&self, rel: &str, value: &impl Serialize) -> Result<PathBuf> {
-        let p = self.path(rel)?;
         let bytes = serde_json::to_vec_pretty(value).context("serializing JSON")?;
-        fs::write(&p, bytes).with_context(|| format!("writing {}", p.display()))?;
-        Ok(p)
+        self.write_bytes(rel, &bytes)
     }
 
     /// Write UTF-8 text (no BOM) to `rel`.
     pub fn write_text(&self, rel: &str, text: &str) -> Result<PathBuf> {
+        self.write_bytes(rel, text.as_bytes())
+    }
+
+    /// Small outputs are counted in the staging budget but never refused for it.
+    fn write_bytes(&self, rel: &str, bytes: &[u8]) -> Result<PathBuf> {
         let p = self.path(rel)?;
-        fs::write(&p, text).with_context(|| format!("writing {}", p.display()))?;
+        fs::write(&p, bytes).with_context(|| format!("writing {}", p.display()))?;
+        if let Ok(r) = normalize_rel(rel) {
+            self.commit_bytes(Some(&r), 0, bytes.len() as u64);
+        }
         Ok(p)
     }
 
     // ---- commands ------------------------------------------------------------------------------
 
-    /// Resolve a bare tool name (`bcdedit`, `reagentc.exe`) to the running OS's System32,
-    /// falling back to a PATH search. Paths are returned unchanged.
+    /// Resolve a bare tool name (`bcdedit`, `reagentc.exe`) to the running OS: System32, then
+    /// System32\Wbem, System32\WindowsPowerShell\v1.0, then SysWOW64. Never a PATH search
+    /// (that could run a planted exe from the exe's own folder, elevated). If the tool is
+    /// nowhere, returns the (missing) System32 path, so starting it fails. Paths are returned
+    /// unchanged. See [`Ctx::try_tool`].
     pub fn tool(&self, exe: &str) -> PathBuf {
-        let p = Path::new(exe);
-        if p.components().count() > 1 {
-            return p.to_path_buf();
-        }
-        let with_ext = if p.extension().is_some() {
-            exe.to_string()
-        } else {
-            format!("{exe}.exe")
-        };
-        let cand = self.host_system32.join(&with_ext);
-        if cand.is_file() {
-            cand
-        } else {
-            PathBuf::from(exe)
+        match self.try_tool(exe) {
+            Ok(p) => p,
+            Err(_) => self.host_system32.join(with_exe_ext(exe)),
         }
     }
 
-    /// Run `program args...` (bare names resolved with [`Ctx::tool`]), capturing output,
-    /// killing the process tree after `timeout`. `Err` only if it could not be started;
-    /// a non-zero exit or timeout is reported in [`CmdOutput`].
+    /// Like [`Ctx::tool`], but `Err("<exe> not available ...")` when a bare name is not found.
+    pub fn try_tool(&self, exe: &str) -> Result<PathBuf> {
+        let p = Path::new(exe);
+        if p.components().count() > 1 || p.is_absolute() {
+            return Ok(p.to_path_buf());
+        }
+        let name = with_exe_ext(exe);
+        let dirs = [
+            self.host_system32.clone(),
+            self.host_system32.join("Wbem"),
+            self.host_system32.join(r"WindowsPowerShell\v1.0"),
+            self.host_windows_dir.join("SysWOW64"),
+        ];
+        for d in &dirs {
+            let cand = d.join(&name);
+            if cand.is_file() {
+                return Ok(cand);
+            }
+        }
+        bail!(
+            "{name} not available (not in {} or its Wbem/PowerShell/SysWOW64 folders)",
+            self.host_system32.display()
+        )
+    }
+
+    /// Run `program args...` (bare names resolved with [`Ctx::try_tool`]), capturing output,
+    /// killing the process tree after `timeout`. `Err` if it could not be started (including
+    /// "not available"); a non-zero exit or timeout is reported in [`CmdOutput`].
     pub fn run_cmd<S: AsRef<OsStr>>(
         &self,
         name: &str,
@@ -271,7 +575,8 @@ impl Ctx {
         args: &[S],
         timeout: Duration,
     ) -> Result<CmdOutput> {
-        let mut cmd = Command::new(self.tool(program));
+        let exe = self.try_tool(program).with_context(|| name.to_string())?;
+        let mut cmd = Command::new(exe);
         cmd.args(args);
         self.run_command(name, cmd, timeout)
     }
@@ -434,6 +739,11 @@ impl Ctx {
     /// Copy one file into staging, keeping at most `limits.max_file_bytes` (the head, or the
     /// tail if `limits.tail`). Opens with full sharing + backup semantics so files in use
     /// can be read; keeps the source mtime. Errors are logged and returned.
+    ///
+    /// Copies in [`COPY_CHUNK`] pieces, stopping when the run is cancelled or the scope
+    /// sealed. Refused with `Err` ("skipped: staging budget exhausted (...)", see
+    /// [`is_budget_exhausted`]) when the bytes to copy would exceed the staging budget or
+    /// leave less than the free-space reserve on the staging volume.
     pub fn copy_capped(&self, src: &Path, rel_dst: &str, limits: CopyLimits) -> Result<CopyResult> {
         let res = self.copy_capped_inner(src, rel_dst, limits);
         match &res {
@@ -481,30 +791,72 @@ impl Ctx {
         if offset > 0 {
             f.seek(SeekFrom::Start(offset))?;
         }
-        let dst = self.path(rel_dst)?;
-        let result = (|| -> Result<u64> {
-            let mut w = BufWriter::with_capacity(1 << 20, File::create(&dst)?);
-            let n = io::copy(&mut (&mut f).take(take), &mut w)?;
-            let file = w.into_inner().map_err(|e| e.into_error())?;
-            if let Some(m) = modified {
-                let _ = file.set_modified(m);
+        self.check_writable()?;
+        let rel = normalize_rel(rel_dst)?;
+        self.reserve_bytes(take)
+            .map_err(|e| anyhow::Error::new(e).context(format!("copying {}", src.display())))?;
+        let dst = match self.path(rel_dst) {
+            Ok(d) => d,
+            Err(e) => {
+                self.commit_bytes(None, take, 0);
+                return Err(e);
             }
-            Ok(n)
-        })();
+        };
+        let result = self.copy_chunks(&mut f, &dst, take, modified);
         match result {
-            Ok(n) => Ok(CopyResult {
-                dst,
-                rel: normalize_rel(rel_dst)?,
-                source_bytes: len,
-                copied_bytes: n,
-                truncated: take < len,
-                modified,
-            }),
+            Ok(n) => {
+                self.commit_bytes(Some(&rel), take, n);
+                Ok(CopyResult {
+                    dst,
+                    rel,
+                    source_bytes: len,
+                    copied_bytes: n,
+                    truncated: take < len,
+                    modified,
+                })
+            }
             Err(e) => {
                 let _ = fs::remove_file(&dst);
+                self.commit_bytes(None, take, 0);
                 Err(e.context(format!("copying {}", src.display())))
             }
         }
+    }
+
+    /// Copy up to `take` bytes from `f` to a new file `dst` in [`COPY_CHUNK`] pieces,
+    /// stopping when the run is cancelled or this scope sealed. A short source is fine.
+    fn copy_chunks(
+        &self,
+        f: &mut File,
+        dst: &Path,
+        take: u64,
+        modified: Option<SystemTime>,
+    ) -> Result<u64> {
+        let mut out = File::create(dst)?;
+        let mut buf = vec![0u8; COPY_CHUNK.min(take.max(1) as usize)];
+        let mut done = 0u64;
+        while done < take {
+            if self.is_cancelled() {
+                bail!("cancelled: the run is shutting down");
+            }
+            if self.is_sealed() {
+                bail!("cancelled: staging sealed for this collector");
+            }
+            let want = (take - done).min(buf.len() as u64) as usize;
+            let n = match f.read(&mut buf[..want]) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            };
+            out.write_all(&buf[..n])?;
+            done += n as u64;
+        }
+        out.flush()?;
+        if let Some(m) = modified {
+            let _ = out.set_modified(m);
+        }
+        Ok(done)
     }
 
     /// Copy a directory tree into staging under `rel_dst`, applying `limits`. Locked,
@@ -578,7 +930,7 @@ impl Ctx {
             limits.max_file_bytes
         };
         for (path, rel, len, _) in found {
-            if self.is_cancelled() {
+            if self.is_cancelled() || self.is_sealed() {
                 res.skipped.push((path, "run is shutting down".into()));
                 continue;
             }
@@ -601,6 +953,14 @@ impl Ctx {
                     res.bytes += c.copied_bytes;
                     res.copied.push(c);
                 }
+                // Text starts with "skipped: staging budget exhausted (...)".
+                Err(e) if is_budget_exhausted(&e) => res.skipped.push((
+                    path,
+                    e.chain()
+                        .find(|c| c.is::<BudgetExhausted>())
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| format!("{e:#}")),
+                )),
                 Err(e) => res.failed.push((path, format!("{e:#}"))),
             }
         }
@@ -915,6 +1275,26 @@ fn normalize_rel(rel: &str) -> Result<String> {
         bail!("invalid staging path {rel:?}: must be relative");
     }
     Ok(parts.join("/"))
+}
+
+fn with_exe_ext(exe: &str) -> String {
+    if Path::new(exe).extension().is_some() {
+        exe.to_string()
+    } else {
+        format!("{exe}.exe")
+    }
+}
+
+/// (budget, reserve) for a staging dir: budget = min(4 GiB, 25% of the free space),
+/// reserve = min(1 GiB, 5% of the volume).
+fn default_budget(staging: &Path) -> (u64, u64) {
+    match free_space(staging) {
+        Some((free, total)) => (
+            DEFAULT_STAGING_BUDGET.min(free / 4),
+            MAX_FREE_RESERVE.min(total / 20),
+        ),
+        None => (DEFAULT_STAGING_BUDGET, MAX_FREE_RESERVE),
+    }
 }
 
 /// All files below `dir` as (relative path with `/`, size).
@@ -1334,6 +1714,105 @@ pub(crate) mod tests {
                 .iter()
                 .any(|f| f.path == "dumps/sub/b.dmp")
         );
+        let _ = fs::remove_dir_all(&ctx.staging);
+    }
+
+    #[test]
+    fn sealed_scope_refuses_writes() {
+        let root = test_ctx("seal");
+        let a = root.scoped("a");
+        let b = root.scoped("b");
+        a.write_text("a/one.txt", "1").unwrap();
+        let src = root.staging.join("src.bin");
+        fs::write(&src, vec![7u8; 3000]).unwrap();
+
+        let handed = root.hand_off("a");
+        assert_eq!(handed.len(), 1);
+        assert!(a.is_sealed() && !b.is_sealed());
+        let e = a.path("a/two.txt").unwrap_err();
+        assert!(format!("{e:#}").contains("handed to the archive writer"), "{e:#}");
+        assert!(a.dir("a/d").is_err());
+        assert!(a.write_text("a/three.txt", "3").is_err());
+        assert!(a.copy_capped(&src, "a/src.bin", CopyLimits::UNLIMITED).is_err());
+        assert!(a.scratch_dir("x").is_err());
+        assert!(!root.staging.join(r"a\src.bin").exists());
+        // Other scopes still work.
+        b.write_text("b/one.txt", "1").unwrap();
+        b.copy_capped(&src, "b/src.bin", CopyLimits::UNLIMITED)
+            .unwrap();
+        // files_of keeps listing handed-off files after they are gone from staging.
+        fs::remove_file(root.staging.join(r"a\one.txt")).unwrap();
+        root.note_file("a/one.txt", "truncated: test");
+        let f = root.files_of("a");
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].note.as_deref(), Some("truncated: test"));
+
+        // Scratch is a sibling of staging, not inside it.
+        let s = b.scratch_dir("hives").unwrap();
+        assert!(!s.starts_with(&root.staging) && s.is_dir());
+        assert_eq!(s.parent().unwrap().parent(), root.staging.parent());
+
+        root.seal_all();
+        assert!(b.path("b/two.txt").is_err() && root.path("x.txt").is_err());
+        assert!(b.scratch_dir("more").is_err());
+        root.remove_scratch();
+        assert!(!root.scratch_root().exists());
+        let _ = fs::remove_dir_all(&root.staging);
+    }
+
+    #[test]
+    fn budget_exhausted_skips() {
+        let ctx = test_ctx("budget").scoped("c");
+        let src = ctx.staging.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("small.bin"), vec![1u8; 50]).unwrap();
+        fs::write(src.join("big.bin"), vec![2u8; 80]).unwrap();
+        ctx.set_staging_budget(100);
+        assert_eq!(ctx.staging_budget(), 100);
+
+        ctx.copy_capped(&src.join("small.bin"), "s/small.bin", CopyLimits::UNLIMITED)
+            .unwrap();
+        assert_eq!(ctx.staged_bytes().0, 50);
+        let e = ctx
+            .copy_capped(&src.join("big.bin"), "s/big.bin", CopyLimits::UNLIMITED)
+            .unwrap_err();
+        assert!(is_budget_exhausted(&e));
+        assert!(
+            format!("{e:#}").contains("skipped: staging budget exhausted"),
+            "{e:#}"
+        );
+        assert!(!ctx.staging.join(r"s\big.bin").exists());
+        let t = ctx
+            .copy_tree_capped(&src, "t", &TreeLimits::new().extensions(&["bin"]))
+            .unwrap();
+        // 50 bytes left: big (80) is skipped with the phrase, small (50) fits.
+        assert_eq!(t.copied.len(), 1, "{t:?}");
+        assert_eq!(t.skipped.len(), 1, "{t:?}");
+        assert!(t.skipped[0].1.starts_with("skipped: staging budget exhausted"));
+        assert!(t.failed.is_empty());
+
+        // The archive writer deleting files gives the bytes back.
+        ctx.staging_removed("s/small.bin");
+        ctx.staging_removed("t/small.bin");
+        assert_eq!(ctx.staged_bytes().0, 0);
+        assert_eq!(ctx.staged_bytes().1, 100);
+        ctx.copy_capped(&src.join("big.bin"), "s/big.bin", CopyLimits::UNLIMITED)
+            .unwrap();
+        let _ = fs::remove_dir_all(&ctx.staging);
+    }
+
+    #[test]
+    fn tools_never_bare_names() {
+        let ctx = test_ctx("tool");
+        assert!(ctx.try_tool("cmd").unwrap().starts_with(&ctx.host_system32));
+        assert!(ctx.try_tool("wmic").is_ok() || !ctx.host_system32.join(r"wbem\wmic.exe").exists());
+        let e = ctx.try_tool("definitely-not-a-tool-xyz").unwrap_err();
+        assert!(format!("{e}").contains("not available"));
+        assert!(ctx.tool("definitely-not-a-tool-xyz").is_absolute());
+        let e = ctx
+            .run_cmd("x", "definitely-not-a-tool-xyz", &["/?"], Duration::from_secs(5))
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("not available"), "{e:#}");
         let _ = fs::remove_dir_all(&ctx.staging);
     }
 }

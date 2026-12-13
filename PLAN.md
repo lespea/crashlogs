@@ -23,7 +23,7 @@ that the tool:
 
 | Topic | Choice | Why |
 |---|---|---|
-| Archive | `tar` + `zstd` crates → `.tar.zst` (multithreaded, level 12 by default, `--level`) | Standard format. zar-rs is a custom format that `tar`, `zstd` and 7-Zip can't open, and it is ~5 weeks old and mostly unreviewed AI-written code. |
+| Archive | `tar` + `zstd` crates → `.tar.zst` (multithreaded, level 10 by default, `--level`), written by a streaming writer thread while collectors run | Standard format. zar-rs is a custom format that `tar`, `zstd` and 7-Zip can't open, and it is ~5 weeks old and mostly unreviewed AI-written code. |
 | Unpacking on our side | `crashlogs unpack <file> [dir]` subcommand | Windows `tar` may not have zstd built in, so the tool can unpack its own archives. |
 | Event logs | `windows` crate: `EvtExportLog` (raw .evtx) + `EvtQuery`/`EvtRender`/`EvtFormatMessage` (rendered key events) | Exports live channels without locking problems, and `EvtFormatMessage` gives the real Event Viewer message text. The `evtx` crate is only a parser for .evtx files and can't render messages, so it isn't needed. |
 | Event logs (offline mode) | Copy raw `.evtx` from `<drive>\Windows\System32\winevt\Logs`, render key events with the **`evtx` crate** | Offline, the event log service isn't running for that install, but the files aren't locked. The `evtx` crate gives event data fields without message text, which is enough for IDs and bugcheck codes. |
@@ -36,20 +36,42 @@ that the tool:
 
 ## Behaviour
 
-1. Banner, admin check (warn and continue with reduced collection if not elevated).
-2. Create a staging dir in `%TEMP%\crashlogs-<ts>`.
-3. Run collectors (slow ones in parallel threads). Each collector:
+1. Banner, admin check (warn and continue with reduced collection if not elevated). Only
+   SeBackupPrivilege is enabled (read anything); never SeRestorePrivilege.
+2. Create a staging dir in `%TEMP%\crashlogs-<ts>` (offline/WinPE: see below) and a scratch dir
+   `<staging>.scratch` next to it (never archived, deleted at exit). Start the archive writer
+   thread on `<name>.tar.zst.partial`.
+3. Run collectors from ONE queue, longest `expected()` first, at most 4 at once (`--jobs`). Each
+   collector:
    - is isolated: errors and panics (`catch_unwind`) are caught, logged, and never abort the run;
-   - has a time budget; subprocesses are killed on timeout;
-   - prints one progress line: `[ok] Event logs (12.3s)` / `[warn] dxdiag: timed out`.
-4. Run checks → `SUMMARY.txt` (top of the archive, human-readable) + `summary.json`.
-5. Write `manifest.json` (tool version, args, per-collector status/duration/files/errors, sizes) and
-   `collector.log`.
-6. Stream staging dir → `.tar.zst`, delete staging, print the path, open Explorer with the file
-   selected, "Press Enter to close".
+   - has a time budget counted from its own start; subprocesses are killed on timeout; a
+     timed-out collector is detached and no longer counts against `--jobs`;
+   - prints one progress line: `[ok] Event logs (12.3s)` / `[warn] dxdiag: timed out`;
+   - when it finishes (ok/warn/fail), its scope is sealed and its files go to the writer, which
+     appends them and deletes them from staging (analysis inputs, `model::ANALYSIS_INPUTS`, are
+     kept until the end). Staging therefore only holds what is in flight.
+4. Run checks → `SUMMARY.txt` (human-readable) + `summary.json`.
+5. `cancel()`, give timed-out collectors 5 s, then archive their files as they are ("possibly
+   incomplete" in the manifest), then any unattributed leftovers.
+6. Write `manifest.json` (tool version, args, per-collector status/duration/files/errors, sizes,
+   plus staging/archive info), seal staging, append SUMMARY.txt, summary.json, manifest.json,
+   collector.log as the LAST entries, finish, rename `.partial`, delete staging and scratch, print
+   the path(s), open Explorer with the file selected, "Press Enter to close".
 
-CLI (clap): `--days N` (default 30), `--out DIR`, `--level N`, `--include-full-dump`,
+Disk safety: copies into staging have a byte budget (bytes present at once: default
+min(4 GiB, 25% of the free space on the staging volume), `--max-bytes`) and always leave
+min(1 GiB, 5% of the volume) free; refused copies are skipped with "skipped: staging budget
+exhausted". The archive is capped at 8 GiB (`--max-archive-bytes`). A read error mid-file
+zero-fills the entry (manifest note `truncated: <err>`); a write error (disk full) aborts the
+archive and a small `<name>-minimal.tar.zst` (summary, manifest, logs, JSON) is written to the
+next writable output location instead. On a FAT/FAT32 output volume the archive is split into
+complete parts below 3.9 GiB (`<name>-part2.tar.zst`, ...; `--max-part-bytes`); `unpack` reads
+all parts and re-joins files that were split across them.
+
+CLI (clap): `--days N` (default 30), `--out DIR`, `--level N` (default 10), `--include-full-dump`,
 `--include-security`, `--deep`, `--no-open`, `--no-pause`, `--offline <DRIVE>`, subcommand `unpack`.
+Hidden (testing/tuning): `--jobs N` (4), `--max-bytes SIZE`, `--max-archive-bytes SIZE`,
+`--max-part-bytes SIZE` (sizes like `500M`, `4G`).
 
 ### Offline mode (Windows won't boot)
 
@@ -65,6 +87,10 @@ CLI (clap): `--days N` (default 30), `--out DIR`, `--level N`, `--include-full-d
   The detected mode and why are printed in the banner, and recorded in the manifest and SUMMARY.txt.
 - Output location offline: next to the exe (the USB stick). If that isn't writable, the first
   writable non-WinPE drive that isn't the target, and failing that the target drive's root.
+  Drive scans and writability probes run on worker threads with a 10 s timeout per drive, so a
+  dying disk can't stall the start. Staging goes next to the output unless that is on the
+  target, else another writable drive, else `%TEMP%` if it has >= 1 GiB free; only as a last
+  resort on the target drive, with a printed warning that is also recorded in the manifest.
   WinRE has no Explorer, so the tool prints the full path in big letters and waits for Enter.
 - The README for the brother explains how to start it from WinRE: Troubleshoot → Advanced options
   → Command Prompt, type `notepad` and use File → Open to find the USB drive letter, then run
@@ -72,31 +98,35 @@ CLI (clap): `--days N` (default 30), `--out DIR`, `--level N`, `--include-full-d
 - Collectors used offline: raw `.evtx` copy plus `evtx`-crate key events, all file collectors
   rooted at the offline drive, offline registry via `RegLoadAppKey` on copies of the `SYSTEM` and
   `SOFTWARE` hives (dump config, drivers/services with start type, installed programs, BIOS info),
-  `bcdedit /enum all`, `reagentc /info`, `dism /image:<drive>\ /get-packages`, and
-  `chkdsk <drive> /scan` (read-only) only with `--deep`.
-- Skipped offline (marked `[skip] offline`): CIM/PowerShell, msinfo32, dxdiag, tasklist,
+  `bcdedit /enum all`, `reagentc /info`; hotfixes come from the CBS packages in the SOFTWARE
+  hive copy by default. Only with `--deep`: `dism /image:<drive>\ /get-packages` (it loads the
+  offline hives read-write) and a read-only disk check (`fsutil dirty query <drive>`,
+  `fsutil repair state <drive>`, then plain `chkdsk <drive>` with no switches).
+- Skipped offline (marked `[skip] offline`): CIM/PowerShell, msinfo32 (live, `--deep` only), dxdiag, tasklist,
   powercfg, live `EvtExportLog`.
 - The scaffold must build and run on plain WinPE: static CRT only, no PowerShell dependency in the
   offline path, and graceful handling of missing system DLLs or APIs.
 
 ## Archive layout
 
+Entry order (see `model::FINAL_ENTRIES`): each collector's files as soon as it finished, then
+the files of collectors that timed out, then unattributed leftovers, then `SUMMARY.txt`,
+`summary.json`, `manifest.json`, `collector.log` as the LAST four entries. (SUMMARY.txt can't be
+first any more: the archive is written while collecting.) No path appears twice.
+
 ```
-SUMMARY.txt                 human-readable findings (see Checks)
-summary.json
-manifest.json
-collector.log
 events/
   raw/<Channel>.evtx        EvtExportLog, last --days days
   key_events.jsonl          rendered, filtered crash-relevant events (schema below)
   key_events.txt            same, as a sorted text timeline
 dumps/
-  minidump/*.dmp            C:\Windows\Minidump (all)
+  minidump/*.dmp            C:\Windows\Minidump, newest 50, each ≤ 64 MB
   LiveKernelReports/**      newest 10 files, ≤ 512 MB each
   MEMORY.DMP                only with --include-full-dump
 wer/
   ReportArchive/**, ReportQueue/**   Report.wer + small files; .dmp/.hdmp ≤ 256 MB, newest 20
-  CrashDumps/**             %LOCALAPPDATA%\CrashDumps for each profile, newest 20, ≤ 256 MB
+  CrashDumps/**             %LOCALAPPDATA%\CrashDumps for each profile, newest 20 per profile,
+                            40 total across profiles, ≤ 256 MB
 system/
   systeminfo.txt, msinfo32.nfo, dxdiag.txt, driverquery.csv, pnputil_*.txt,
   tasklist.txt, services.json, installed_programs.json, hotfixes.json,
@@ -114,6 +144,10 @@ logs/
   Panther/*.log             setup/upgrade logs, ≤ 20 MB each
 boot/
   bcdedit_enum_all.txt, reagentc_info.txt, bootstat (file metadata only)
+SUMMARY.txt                 human-readable findings (see Checks)
+summary.json
+manifest.json
+collector.log
 ```
 
 ### Event channels exported (raw .evtx)
@@ -141,7 +175,7 @@ plus Security only with `--include-security`. Channels that don't exist are skip
 | Application Error 1000, Application Hang 1002 | App crashes/hangs |
 | Service Control Manager 7031/7034 | Services crashing |
 | Kernel-Boot / Kernel-General 12/13 | Boot and shutdown times |
-| MemoryDiagnostics-Results 1101/1201 | Windows Memory Diagnostic results |
+| MemoryDiagnostics-Results 1101/1102/1201/1202 | Windows Memory Diagnostic results (error results may use 1102/1202) |
 | Kernel-Power 137/125 (thermal), Resource-Exhaustion 2004 | Thermal events, low memory |
 | Wininit 1001, Chkdsk 26212/26214/26226 | chkdsk results from boot-time checks |
 | Kernel-Boot 20/27/30/153, Kernel-PnP 219 | Boot phases, driver load failures at boot |
@@ -157,8 +191,9 @@ Each check prints `OK / WARN / BAD / UNKNOWN` plus one or two lines of evidence:
 
 - **Boot failures (first):** each SrtTrail.txt session with its date, "Root cause found" and
   the tests that failed; BCD sanity (`{default}` device/osdevice resolve, `recoveryenabled`);
-  WinRE enabled; boot-time chkdsk results; updates or driver installs within 48h before the
-  first failure.
+  WinRE enabled; boot-time chkdsk results (and, with `--deep`, the read-only disk check:
+  `fsutil dirty query`, `fsutil repair state`, plain `chkdsk`); updates or driver installs
+  within 48h before the first failure.
 - **Crash history:** counts and timeline of BSODs by bugcheck code with names (0x124 WHEA,
   0x9F, 0x133, 0x1A, 0x50, 0x3B, 0x7E, 0xD1, 0x116/0x117 TDR, 0xEF, 0x139, …), Kernel-Power 41
   with code 0 vs non-zero, 6008 unexpected shutdowns, app crashes grouped by faulting module.
@@ -182,8 +217,9 @@ Cargo.toml, build.rs (manifest), .cargo/config.toml (crt-static)
 src/main.rs           CLI, banner, orchestration, final prompt
 src/ctx.rs            Ctx { staging, days, flags, log }, helpers: run_cmd_with_timeout,
                       copy_capped, write_json, powershell_json
-src/runner.rs         Collector trait, parallel runner, catch_unwind, manifest entries
-src/archive.rs        tar.zst writer + unpack
+src/runner.rs         Collector trait, queue runner (longest expected first, --jobs cap),
+                      catch_unwind, hand-off of finished collectors, manifest entries
+src/archive.rs        streaming tar.zst writer thread (parts, size cap, fallback) + unpack
 src/collectors/eventlog.rs   EvtExportLog + key events
 src/collectors/files.rs      dumps, WER, LiveKernelReports, setupapi/CBS/dism logs
 src/collectors/sysinfo.rs    commands, CIM queries, registry exports (live + offline hives)
@@ -225,10 +261,23 @@ The crate is a library (`src/lib.rs`) plus a thin bin, so pub items never trigge
   &Manifest) -> anyhow::Result<()>`, must always write `SUMMARY.txt` + `summary.json`.
 - **`runner::Collector`** (`Send + Sync`): `name() -> &'static str` (display name, log scope,
   manifest key; unique), `applies(&Ctx) -> Applicability { Yes | Skip(String) }` (default Yes;
-  `Applicability::live_only(ctx)` gives `Skip("offline")`), `budget() -> Duration`, `slow() -> bool`
-  (default false; slow ones run in parallel threads), `run(&Ctx) -> anyhow::Result<CollectorReport
-  { notes, warnings }>` (`r.note(..)`, `r.warn(..)`; any warning ⇒ `[warn]`). Panics/errors ⇒
-  `[fail]`; over budget ⇒ `timeout` and the thread is abandoned. Check `ctx.is_cancelled()` in long loops.
+  `Applicability::live_only(ctx)` gives `Skip("offline")`), `budget() -> Duration` (counted from
+  the collector's own start), `expected() -> Duration` (typical run time; the runner starts
+  collectors longest-expected-first, at most `--jobs` (4) at once; default: `slow()` ⇒
+  `budget()/4`, else 1 s), `slow() -> bool` (default false; now only feeds the default
+  `expected()`), `run(&Ctx) -> anyhow::Result<CollectorReport { notes, warnings }>`
+  (`r.note(..)`, `r.warn(..)`; any warning ⇒ `[warn]`). Panics/errors ⇒ `[fail]`; over budget ⇒
+  `timeout` and the thread is abandoned. Check `ctx.is_cancelled()` in long loops. Helper threads
+  should be named with `runner::THREAD_PREFIX` (`collector:`) so their panics are reported as
+  collector panics.
+- **Streaming and sealing:** when `run` returns, the runner hands the collector's files to the
+  archive writer and SEALS its scope: from then on `ctx.path`/`dir`/`write_*`/`copy_*`/
+  `scratch_dir` return `Err` for that scope, and running copies stop at the next 1 MB chunk.
+  So: never keep writing from a background thread after `run` returns. After the manifest the
+  whole staging is sealed (`seal_all`). Non-analysis files are deleted from staging right after
+  archiving: never read another collector's output (only analysis reads outputs, and only the
+  files matched by `model::ANALYSIS_INPUTS`, which stay until the end; add to that list when
+  analysis starts reading a new file).
 - **`ctx::Ctx`** (Clone, Send + Sync, derefs to `Settings`): `ctx.target` (`Target::{Live,
   Offline{root}}`, `.windows_dir()`, `.system32()`, `.root()`, `.drive_letter()`, `.is_offline()`),
   `ctx.detection` (reason, `error`, `other_candidates`, `winpe`), `ctx.days`, `ctx.since` (`cutoff:
@@ -238,13 +287,23 @@ The crate is a library (`src/lib.rs`) plus a thin bin, so pub items never trigge
   `ctx.hostname`, `ctx.host_windows_dir`/`host_system32` (the RUNNING OS: run tools from there).
 - **Outputs:** `ctx.path(rel)` → staging path, parents created, file attributed to the collector in
   the manifest (that is how `files` per collector is computed: every path from `path()`/`dir(rel)`
-  of the collector's scoped Ctx; `dir()` attributes everything later found below it).
+  of the collector's scoped Ctx; `dir()` attributes everything later found below it, except
+  files another scope got via `path()`: use a directory of your own).
   `ctx.write_json(rel, &T)`, `ctx.write_text(rel, &str)`. Rel paths use `/`, see `model.rs` consts.
+  `ctx.files_of(scope)` keeps listing handed-off files after they were deleted from staging;
+  `FileEntry.note` carries `truncated: ...` / `possibly incomplete: ...` / `not archived: ...`.
+- **Scratch:** `ctx.scratch_dir(name) -> Result<PathBuf>`: a per-run directory
+  `<staging>.scratch\<name>`, a SIBLING of staging (never archived, not in the staging budget),
+  deleted by main at exit, timeouts included. For temporary files such as hive copies to load.
+  Refused once the scope is sealed.
 - **Commands:** `ctx.run_cmd(name, "bcdedit", &["/enum","all"], timeout) -> Result<CmdOutput {status:
   Option<i32>, stdout, stderr, timed_out, duration}>` (`.success()`), `ctx.run_command(name, Command,
   timeout)`, `ctx.run_cmd_to_file(rel, program, args, timeout)` (stdout, then `----- stderr -----`,
-  then a `[crashlogs] ...` line on timeout/non-zero exit). Bare names resolve via `ctx.tool(exe)` to
-  host System32. Process tree killed on timeout (job object). Output decoded by `ctx::decode_text`
+  then a `[crashlogs] ...` line on timeout/non-zero exit). Bare names resolve via
+  `ctx.try_tool(exe)` to host System32, System32\Wbem, System32\WindowsPowerShell\v1.0 or
+  SysWOW64; if absent, `run_cmd` returns `Err("<exe>.exe not available ...")`. There is NO PATH
+  search (it would find a planted exe next to crashlogs.exe and run it elevated); never pass a
+  bare name to `Command::new` yourself. `ctx.tool(exe)` returns the (missing) System32 path then. Process tree killed on timeout (job object). Output decoded by `ctx::decode_text`
   (UTF-16 BOM/NULs → UTF-16LE, UTF-8, else OEM code page); reuse it for UTF-16 files (SrtTrail).
 - **PowerShell (live only, never offline):** `ctx.powershell_json(rel, script, timeout)`: runs via
   `-EncodedCommand`, wraps as `ConvertTo-Json -Depth 4 -InputObject @(<script>)` ⇒ file is ALWAYS
@@ -256,12 +315,20 @@ The crate is a library (`src/lib.rs`) plus a thin bin, so pub items never trigge
   .filter(|p| ..)) -> Result<TreeCopyResult {copied, skipped, failed, bytes, source_missing}>`.
   Files are opened with FILE_SHARE_READ|WRITE|DELETE + backup semantics (SeBackupPrivilege is enabled
   when elevated); locked/denied files are logged and skipped. `ctx::open_shared(path)` for your own reads.
+  Copies run in 1 MB chunks and stop on cancel/seal. Staging budget: a copy that would exceed it
+  (or leave less than the free-space reserve) returns `Err` whose text starts with
+  "skipped: staging budget exhausted (...)" (`ctx::is_budget_exhausted(&err)`);
+  `copy_tree_capped` lists such files in `skipped` with that text. Turn them into a warning and
+  an inventory note. Only bytes written through the helpers are budgeted (external tools'
+  output is not, but the free-space reserve still applies to every copy).
 - **Logging:** `ctx.log(msg)` → `collector.log` (`<time> [<scope>] msg`); `ctx.log_lines()`.
 - **Model (`model.rs`):** one `pub const` per archive file with a `/// contract:` line (writer +
   format), `KeyEvent` (JSONL schema), `KEY_EVENT_FILTERS` / `is_key_event` /
   `key_event_filters_for(channel)`, `evtx_file_name(channel)` (`/` → `%4`), `CIM_CLASSES` +
   `cim_path(class)`, `FileInventoryEntry`, `ServiceEntry`, `InstalledProgram`, `RegistryValues`,
-  `Manifest`/`CollectorEntry`/`Status`. Changing a schema = tell the analysis agent.
+  `Manifest`/`CollectorEntry`/`Status`, `FINAL_ENTRIES` (archive order), `ANALYSIS_INPUTS` /
+  `is_analysis_input`. manifest.json = `Manifest` plus the flattened `RunInfo` keys (`staging`,
+  `archive`, `jobs`, `unattributed_files`). Changing a schema = tell the analysis agent.
 - **Testing non-elevated:** the manifest makes the exe require admin (launch fails with error 740).
   Build a test exe without it: `$env:CRASHLOGS_NO_MANIFEST="1"; $env:CARGO_TARGET_DIR="<scratch>\t";
   cargo build --release` (separate target dir so the real build keeps its manifest), then run

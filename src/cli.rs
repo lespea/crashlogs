@@ -20,7 +20,7 @@ pub struct Cli {
     #[arg(long, value_name = "DIR")]
     pub out: Option<PathBuf>,
     /// zstd compression level (1-22).
-    #[arg(long, default_value_t = 12, value_parser = clap::value_parser!(i32).range(1..=22))]
+    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(i32).range(1..=22))]
     pub level: i32,
     /// Also copy the full MEMORY.DMP (can be many GB, may hold sensitive data).
     #[arg(long)]
@@ -28,7 +28,7 @@ pub struct Cli {
     /// Also export the Security event log (sensitive).
     #[arg(long)]
     pub include_security: bool,
-    /// Slower extra checks (e.g. read-only chkdsk /scan).
+    /// Slower extra checks (read-only disk check: fsutil + plain chkdsk, powercfg reports).
     #[arg(long)]
     pub deep: bool,
     /// Don't open Explorer at the end.
@@ -40,6 +40,44 @@ pub struct Cli {
     /// Collect from an offline Windows on this drive (e.g. E:), as in WinRE.
     #[arg(long, value_name = "DRIVE")]
     pub offline: Option<String>,
+    /// (hidden) How many collectors may run at once.
+    #[arg(long, hide = true, default_value_t = 4, value_parser = clap::value_parser!(u32).range(1..=64))]
+    pub jobs: u32,
+    /// (hidden) Staging byte budget (bytes in staging at once), e.g. 2G, 500M.
+    /// Default: min(4 GiB, 25% of the free space on the staging volume).
+    #[arg(long, hide = true, value_name = "BYTES", value_parser = parse_size)]
+    pub max_bytes: Option<u64>,
+    /// (hidden) Cap on the total compressed archive size (default 8G).
+    #[arg(long, hide = true, value_name = "BYTES", value_parser = parse_size)]
+    pub max_archive_bytes: Option<u64>,
+    /// (hidden) Split the archive into parts of at most this size (default: 3.9G on FAT/FAT32
+    /// output volumes, otherwise no split).
+    #[arg(long, hide = true, value_name = "BYTES", value_parser = parse_size)]
+    pub max_part_bytes: Option<u64>,
+}
+
+/// `123`, `64K`, `500M`, `4G`, `1T` (binary units, case-insensitive, optional `B`/`iB`).
+pub fn parse_size(s: &str) -> Result<u64, String> {
+    let t = s.trim().to_ascii_uppercase();
+    let t = t
+        .strip_suffix("IB")
+        .or_else(|| t.strip_suffix('B'))
+        .unwrap_or(&t);
+    let (num, mul) = match t.chars().last() {
+        Some('K') => (&t[..t.len() - 1], 1u64 << 10),
+        Some('M') => (&t[..t.len() - 1], 1 << 20),
+        Some('G') => (&t[..t.len() - 1], 1 << 30),
+        Some('T') => (&t[..t.len() - 1], 1 << 40),
+        _ => (t, 1),
+    };
+    let n: f64 = num
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid size {s:?} (examples: 1048576, 500M, 4G)"))?;
+    if !(n.is_finite() && n > 0.0) {
+        return Err(format!("size must be positive: {s:?}"));
+    }
+    Ok((n * mul as f64) as u64)
 }
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
@@ -59,8 +97,10 @@ mod tests {
     #[test]
     fn defaults() {
         let c = Cli::try_parse_from(["crashlogs"]).unwrap();
-        assert_eq!((c.days, c.level), (30, 12));
+        assert_eq!((c.days, c.level, c.jobs), (30, 10, 4));
         assert!(c.command.is_none() && c.out.is_none() && c.offline.is_none());
+        assert!(c.max_bytes.is_none() && c.max_archive_bytes.is_none());
+        assert!(c.max_part_bytes.is_none());
         assert!(!(c.include_full_dump || c.include_security || c.deep || c.no_open || c.no_pause));
     }
 
@@ -87,6 +127,30 @@ mod tests {
         assert_eq!(c.offline.as_deref(), Some("E:"));
         assert!(c.include_full_dump && c.include_security && c.deep && c.no_open && c.no_pause);
         assert!(Cli::try_parse_from(["crashlogs", "--level", "30"]).is_err());
+    }
+
+    #[test]
+    fn hidden_flags() {
+        let c = Cli::try_parse_from([
+            "crashlogs",
+            "--jobs",
+            "2",
+            "--max-bytes",
+            "500M",
+            "--max-archive-bytes",
+            "1G",
+            "--max-part-bytes",
+            "65536",
+        ])
+        .unwrap();
+        assert_eq!(c.jobs, 2);
+        assert_eq!(c.max_bytes, Some(500 << 20));
+        assert_eq!(c.max_archive_bytes, Some(1 << 30));
+        assert_eq!(c.max_part_bytes, Some(65536));
+        assert!(Cli::try_parse_from(["crashlogs", "--jobs", "0"]).is_err());
+        assert_eq!(parse_size("3.9G"), Ok((3.9 * (1u64 << 30) as f64) as u64));
+        assert_eq!(parse_size("64KiB"), Ok(65536));
+        assert!(parse_size("lots").is_err() && parse_size("0").is_err());
     }
 
     #[test]
