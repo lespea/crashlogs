@@ -1,51 +1,6664 @@
 //! Checks → `SUMMARY.txt` (human-readable, first file in the archive) + `summary.json`.
 //!
 //! Runs after all collectors, isolated like one (scope "analysis"). Reads only staged files
-//! (paths in `crate::model`) plus `ctx.detection` and the manifest-so-far. Must always write
-//! SUMMARY.txt, starting with the detected mode/reason and `ctx.detection.error` if any.
-//! Keep the checks as pure functions over file contents so they can be unit-tested.
+//! (paths in `crate::model`, plus a few defined below until they move there) plus
+//! `ctx.detection` and the manifest-so-far.
+//!
+//! Structure:
+//! - [`Inputs::load`] reads every staged file through a closure (so tests can feed fixtures)
+//!   into lenient typed inputs. Every input is `Result<T, String>`: `Err` carries the reason
+//!   it is missing or malformed and turns into an `[??]` check, never a panic.
+//! - [`Facts::build`] derives crash/hardware facts from the key events once.
+//! - `check_*` functions are pure `(&Inputs, &Facts) -> CheckResult`.
+//! - [`suspects`] ranks likely causes from the same facts (rules-based, conservative).
+//! - [`render_text`] produces the ASCII SUMMARY.txt; the [`Summary`] itself is summary.json.
+//!
+//! Only an I/O error writing SUMMARY.txt makes [`run`] return `Err`.
 
-use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use std::panic::{self, AssertUnwindSafe};
 
-use crate::ctx::Ctx;
-use crate::model::{Manifest, SUMMARY_JSON, SUMMARY_TXT};
+use jiff::Timestamp;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value};
+
+use crate::ctx::{Ctx, decode_text};
+use crate::model::{self, Manifest, SUMMARY_JSON, SUMMARY_TXT, Status as CollectorStatus};
+
+/// contract (boot.rs): parsed SrtTrail.txt, written only when SrtTrail.txt existed.
+/// `{"last_successful_boot": str|null, "repair_attempts": int|null, "sessions": [...]}`.
+/// TODO(integration): move to model.rs.
+pub const SRT_SESSIONS_JSON: &str = "boot/srt_sessions.json";
+/// contract (boot.rs): copy of `<system32>\Recovery\ReAgent.xml` (WinRE config, offline too).
+pub const REAGENT_XML: &str = "boot/ReAgent.xml";
+/// contract (files.rs): JSON array of FileInventoryEntry for WER report dumps + CrashDumps.
+pub const WER_INVENTORY_JSON: &str = "wer/inventory.json";
+/// contract (sysinfo.rs): RegistryValues of the target's ComputerName key.
+pub const REG_COMPUTER_NAME_JSON: &str = "registry/ComputerName.json";
+/// Raw SrtTrail copy (fallback parse when srt_sessions.json is missing).
+const SRT_TRAIL_TXT: &str = "logs/srt/SrtTrail.txt";
+
+/// SUMMARY.txt wrap width.
+const WIDTH: usize = 100;
+
+// =============================================================================================
+// Entry point
+// =============================================================================================
 
 pub fn run(ctx: &Ctx, manifest: &Manifest) -> anyhow::Result<()> {
-    // TODO(analysis agent): real checks (boot failures first, crash history, hardware,
-    // dump readiness, storage, memory, drivers, system), OK/WARN/BAD/UNKNOWN + evidence.
-    let mut s = String::new();
-    s.push_str(&format!(
-        "crashlogs {} summary (placeholder: checks not implemented yet)\n\n",
-        manifest.version
-    ));
-    s.push_str(&format!("Host:   {}\n", manifest.host));
-    s.push_str(&format!("Mode:   {}\n", ctx.target.describe()));
-    s.push_str(&format!("Reason: {}\n", ctx.detection.reason));
-    if let Some(err) = &ctx.detection.error {
-        s.push_str(&format!("\n!!! ERROR: {err}\n"));
+    let env = Env::from_ctx(ctx, manifest);
+    let staging = ctx.staging.clone();
+    let read = move |rel: &str| std::fs::read(staging.join(rel.replace('/', "\\"))).ok();
+    let target_root = ctx.target.root();
+
+    let built = panic::catch_unwind(AssertUnwindSafe(|| {
+        let mut inputs = Inputs::load(env.clone(), &read);
+        inputs.target_free = disk_free(&target_root);
+        analyze(&inputs)
+    }));
+    let (text, json) = match built {
+        Ok(summary) => (
+            render_text(&summary),
+            serde_json::to_vec_pretty(&summary).ok(),
+        ),
+        Err(p) => {
+            let msg = p
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| p.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "panic".into());
+            ctx.log(format!("analysis panicked: {msg}"));
+            (
+                format!(
+                    "CRASHLOGS SUMMARY - crashlogs {}\n\nANALYSIS INTERNAL ERROR: {}\nHost: {}\n\
+                     Mode: {} ({})\nThe raw data is still in this archive.\n",
+                    env.tool_version,
+                    ascii(&msg),
+                    ascii(&env.host),
+                    ascii(&env.mode),
+                    ascii(&env.mode_reason)
+                ),
+                None,
+            )
+        }
+    };
+    ctx.write_text(SUMMARY_TXT, &text)?;
+    let json = json.unwrap_or_else(|| b"{\"error\":\"analysis failed\"}".to_vec());
+    match ctx.path(SUMMARY_JSON) {
+        Ok(p) => {
+            if let Err(e) = std::fs::write(&p, json) {
+                ctx.log(format!("writing summary.json failed: {e}"));
+            }
+        }
+        Err(e) => ctx.log(format!("summary.json path failed: {e:#}")),
     }
-    s.push_str("\nCollectors:\n");
-    for c in &manifest.collectors {
-        s.push_str(&format!(
-            "  {:<8} {} ({:.1}s){}\n",
-            format!("{:?}", c.status).to_uppercase(),
-            c.name,
-            c.duration_ms as f64 / 1000.0,
-            c.error
+    Ok(())
+}
+
+/// Free / total bytes of the volume holding `root` (best effort).
+fn disk_free(root: &std::path::Path) -> Option<(u64, u64)> {
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    use windows::core::HSTRING;
+    let mut avail = 0u64;
+    let mut total = 0u64;
+    let mut free = 0u64;
+    let path = HSTRING::from(root.to_string_lossy().as_ref());
+    // SAFETY: out-pointers reference live locals.
+    unsafe { GetDiskFreeSpaceExW(&path, Some(&mut avail), Some(&mut total), Some(&mut free)) }
+        .ok()?;
+    (total > 0).then_some((free, total))
+}
+
+// =============================================================================================
+// Result types (also the summary.json schema)
+// =============================================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckStatus {
+    Ok,
+    Unknown,
+    Warn,
+    Bad,
+}
+
+impl CheckStatus {
+    pub fn marker(self) -> &'static str {
+        match self {
+            CheckStatus::Ok => "[OK]",
+            CheckStatus::Warn => "[WARN]",
+            CheckStatus::Bad => "[BAD]",
+            CheckStatus::Unknown => "[??]",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CheckResult {
+    pub id: &'static str,
+    pub status: CheckStatus,
+    pub title: String,
+    pub evidence: Vec<String>,
+}
+
+impl CheckResult {
+    fn new(id: &'static str, status: CheckStatus, title: impl Into<String>) -> Self {
+        CheckResult {
+            id,
+            status,
+            title: title.into(),
+            evidence: Vec::new(),
+        }
+    }
+    fn unknown(id: &'static str, title: impl Into<String>, why: impl Into<String>) -> Self {
+        CheckResult::new(id, CheckStatus::Unknown, title).ev(why)
+    }
+    fn ev(mut self, line: impl Into<String>) -> Self {
+        self.evidence.push(line.into());
+        self
+    }
+    fn push(&mut self, line: impl Into<String>) {
+        self.evidence.push(line.into());
+    }
+    /// Raise the status (never lowers it).
+    fn raise(&mut self, s: CheckStatus) {
+        if s > self.status {
+            self.status = s;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Section {
+    pub title: &'static str,
+    pub checks: Vec<CheckResult>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Suspect {
+    pub rank: usize,
+    pub score: u32,
+    /// strong | moderate | weak
+    pub strength: &'static str,
+    pub title: String,
+    /// One-line evidence formula, e.g. "WHEA 18 x12 + 0x124 x5".
+    pub evidence: String,
+    pub next_steps: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Counts {
+    pub ok: usize,
+    pub warn: usize,
+    pub bad: usize,
+    pub unknown: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Summary {
+    pub tool: &'static str,
+    pub version: String,
+    pub generated: String,
+    pub window_start: String,
+    pub header: Env,
+    pub counts: Counts,
+    /// Computer name of the analysed Windows install (differs from `header.host` offline).
+    pub target_host: Option<String>,
+    pub data_gaps: Vec<String>,
+    pub sections: Vec<Section>,
+    pub top_suspects: Vec<Suspect>,
+    pub suspect_notes: Vec<String>,
+}
+
+// =============================================================================================
+// Environment (header) and inputs
+// =============================================================================================
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CollectorInfo {
+    pub name: String,
+    pub status: String,
+    pub error: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Env {
+    pub tool_version: String,
+    pub host: String,
+    pub offline: bool,
+    pub mode: String,
+    pub mode_reason: String,
+    pub detection_error: Option<String>,
+    pub other_candidates: Vec<String>,
+    pub elevated: bool,
+    pub winpe: bool,
+    pub days: u32,
+    #[serde(skip)]
+    pub now: Timestamp,
+    #[serde(skip)]
+    pub cutoff: Timestamp,
+    pub collectors: Vec<CollectorInfo>,
+}
+
+impl Env {
+    pub fn from_ctx(ctx: &Ctx, m: &Manifest) -> Env {
+        Env {
+            tool_version: m.version.clone(),
+            host: if m.host.is_empty() {
+                ctx.hostname.clone()
+            } else {
+                m.host.clone()
+            },
+            offline: ctx.target.is_offline(),
+            mode: ctx.target.describe(),
+            mode_reason: ctx.detection.reason.clone(),
+            detection_error: ctx.detection.error.clone(),
+            other_candidates: ctx
+                .detection
+                .other_candidates
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect(),
+            elevated: ctx.elevated,
+            winpe: ctx.winpe,
+            days: ctx.days,
+            now: Timestamp::now(),
+            cutoff: ctx.since.cutoff,
+            collectors: m
+                .collectors
+                .iter()
+                .map(|c| CollectorInfo {
+                    name: c.name.clone(),
+                    status: collector_status_name(c.status).into(),
+                    error: c.error.clone(),
+                    warnings: c.warnings.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+fn collector_status_name(s: CollectorStatus) -> &'static str {
+    match s {
+        CollectorStatus::Ok => "ok",
+        CollectorStatus::Warn => "warn",
+        CollectorStatus::Fail => "fail",
+        CollectorStatus::Skip => "skip",
+        CollectorStatus::Timeout => "timeout",
+    }
+}
+
+/// `Some(true)` if a collector whose name contains one of `needles` ran ok/warn, `Some(false)`
+/// if it failed/timed out/was skipped, `None` if there is no such collector.
+fn collector_state(env: &Env, needles: &[&str]) -> Option<bool> {
+    let mut found = None;
+    for c in &env.collectors {
+        let n = c.name.to_ascii_lowercase();
+        if needles.iter().any(|x| n.contains(x)) {
+            let ok = c.status == "ok" || c.status == "warn";
+            found = Some(found.unwrap_or(false) || ok);
+        }
+    }
+    found
+}
+
+/// An input: the value, or why it is not available.
+pub type In<T> = Result<T, String>;
+
+/// One key event (lenient mirror of `model::KeyEvent`).
+#[derive(Debug, Clone, Default)]
+pub struct Ev {
+    pub time: Option<Timestamp>,
+    pub time_raw: String,
+    pub channel: String,
+    pub provider: String,
+    pub id: u32,
+    pub level: String,
+    pub message: String,
+    pub data: Vec<(String, String)>,
+}
+
+impl Ev {
+    fn from_value(v: &Value) -> Ev {
+        let data = match field(v, "data") {
+            Some(Value::Object(m)) => m
+                .iter()
+                .filter_map(|(k, v)| val_str(v).map(|s| (k.clone(), s)))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let time_raw = gs(v, "time").unwrap_or_default();
+        Ev {
+            time: parse_time(&time_raw),
+            time_raw,
+            channel: gs(v, "channel").unwrap_or_default(),
+            provider: gs(v, "provider").unwrap_or_default(),
+            id: gu(v, "event_id").unwrap_or(0) as u32,
+            level: gs(v, "level").unwrap_or_default(),
+            message: field(v, "message")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            data,
+        }
+    }
+
+    /// Lowercase provider without the `Microsoft-Windows-` prefix.
+    fn prov(&self) -> String {
+        let p = self.provider.trim().to_ascii_lowercase();
+        p.strip_prefix("microsoft-windows-")
+            .map(str::to_string)
+            .unwrap_or(p)
+    }
+
+    fn get(&self, key: &str) -> Option<&str> {
+        self.data
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    fn get_any(&self, keys: &[&str]) -> Option<&str> {
+        keys.iter().find_map(|k| self.get(k))
+    }
+
+    /// Values of unnamed/positional data (`Data0..`, `param1..`, `1..`) in numeric order.
+    fn positional_all(&self) -> Vec<&str> {
+        let mut v: Vec<(u32, &str)> = self
+            .data
+            .iter()
+            .filter_map(|(k, val)| {
+                let start = k.find(|c: char| c.is_ascii_digit())?;
+                let (prefix, num) = k.split_at(start);
+                if !num.chars().all(|c| c.is_ascii_digit()) {
+                    return None;
+                }
+                let p = prefix.to_ascii_lowercase();
+                if p == "data" || p == "param" || p.is_empty() {
+                    Some((num.parse().ok()?, val.as_str()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        v.sort_by_key(|x| x.0);
+        v.into_iter().map(|x| x.1).collect()
+    }
+
+    fn positional(&self, idx: usize) -> Option<&str> {
+        self.positional_all()
+            .get(idx)
+            .copied()
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    fn msg_after(&self, label: &str) -> Option<String> {
+        after(&self.message, label)
+    }
+
+    /// Message plus all data values (for keyword searches).
+    fn all_text(&self) -> String {
+        let mut s = self.message.clone();
+        for (_, v) in &self.data {
+            s.push(' ');
+            s.push_str(v);
+        }
+        s
+    }
+
+    fn is_error_level(&self) -> bool {
+        matches!(
+            self.level.trim().to_ascii_lowercase().as_str(),
+            "error" | "critical" | "1" | "2"
+        )
+    }
+}
+
+/// Lenient mirror of `model::FileInventoryEntry`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct InvEntry {
+    #[serde(deserialize_with = "de_string")]
+    pub source: String,
+    #[serde(deserialize_with = "de_opt_u64")]
+    pub bytes: Option<u64>,
+    #[serde(deserialize_with = "de_string")]
+    pub modified: String,
+    #[serde(deserialize_with = "de_opt_string")]
+    pub copied_to: Option<String>,
+    #[serde(deserialize_with = "de_string")]
+    pub note: String,
+}
+
+impl InvEntry {
+    fn file_name(&self) -> &str {
+        basename(&self.source)
+    }
+    fn mtime(&self) -> Option<Timestamp> {
+        parse_time(&self.modified)
+    }
+}
+
+/// Lenient mirror of `model::ServiceEntry`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Svc {
+    #[serde(deserialize_with = "de_string")]
+    pub name: String,
+    #[serde(deserialize_with = "de_string")]
+    pub display_name: String,
+    #[serde(deserialize_with = "de_string")]
+    pub kind: String,
+    #[serde(deserialize_with = "de_string")]
+    pub start: String,
+    #[serde(deserialize_with = "de_opt_string")]
+    pub state: Option<String>,
+    #[serde(deserialize_with = "de_string")]
+    pub image_path: String,
+    #[serde(deserialize_with = "de_opt_string")]
+    pub binary: Option<String>,
+    #[serde(deserialize_with = "de_string")]
+    pub company: String,
+    #[serde(deserialize_with = "de_string")]
+    pub file_version: String,
+    #[serde(deserialize_with = "de_string")]
+    pub file_modified: String,
+}
+
+/// Lenient mirror of `model::InstalledProgram`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Prog {
+    #[serde(deserialize_with = "de_string")]
+    pub name: String,
+    #[serde(deserialize_with = "de_string")]
+    pub version: String,
+    #[serde(deserialize_with = "de_string")]
+    pub publisher: String,
+    #[serde(deserialize_with = "de_string")]
+    pub install_date: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct SrtStep {
+    #[serde(deserialize_with = "de_string")]
+    pub name: String,
+    #[serde(deserialize_with = "de_string")]
+    pub result: String,
+    #[serde(deserialize_with = "de_opt_string")]
+    pub error_code: Option<String>,
+}
+
+impl SrtStep {
+    fn failed(&self) -> bool {
+        let r = self.result.to_ascii_lowercase();
+        let code_bad = self
+            .error_code
+            .as_deref()
+            .and_then(hex_or_dec)
+            .is_some_and(|c| c != 0);
+        code_bad || (!r.is_empty() && !r.contains("success"))
+    }
+    fn describe(&self) -> String {
+        let mut s = self.name.clone();
+        let code = self.error_code.as_deref().unwrap_or("");
+        let result = self.result.trim().trim_end_matches('.');
+        if !result.is_empty() {
+            s.push_str(&format!(": {result}"));
+        }
+        if !code.is_empty() {
+            s.push_str(&format!(" ({code}"));
+            if let Some(m) = win32_error_meaning(code) {
+                s.push_str(&format!(" = {m}"));
+            }
+            s.push(')');
+        }
+        s
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct SrtSession {
+    #[serde(deserialize_with = "de_opt_string")]
+    pub system_disk: Option<String>,
+    #[serde(deserialize_with = "de_opt_string")]
+    pub windows_dir: Option<String>,
+    #[serde(deserialize_with = "de_opt_string")]
+    pub autochk_run: Option<String>,
+    #[serde(deserialize_with = "de_opt_u64")]
+    pub root_cause_count: Option<u64>,
+    #[serde(deserialize_with = "de_vec")]
+    pub tests: Vec<SrtStep>,
+    #[serde(deserialize_with = "de_strings")]
+    pub root_causes: Vec<String>,
+    #[serde(deserialize_with = "de_vec")]
+    pub repair_actions: Vec<SrtStep>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct SrtLog {
+    #[serde(deserialize_with = "de_opt_string")]
+    pub last_successful_boot: Option<String>,
+    #[serde(deserialize_with = "de_opt_u64")]
+    pub repair_attempts: Option<u64>,
+    #[serde(deserialize_with = "de_vec")]
+    pub sessions: Vec<SrtSession>,
+}
+
+/// A change (update, driver, program) with its time.
+#[derive(Debug, Clone)]
+pub struct Change {
+    pub time: Timestamp,
+    /// Only the day is known (YYYYMMDD install dates).
+    pub day_only: bool,
+    /// Times are local, not UTC (setupapi.dev.log).
+    pub local: bool,
+    pub kind: &'static str,
+    pub what: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Inputs {
+    pub env: Env,
+    pub events: In<Vec<Ev>>,
+    pub events_malformed: usize,
+    pub srt: In<SrtLog>,
+    pub srt_source: String,
+    pub srt_text_present: bool,
+    pub bootstat: In<Vec<InvEntry>>,
+    pub dumps: In<Vec<InvEntry>>,
+    pub wer_dumps: In<Vec<InvEntry>>,
+    pub pending_reboot: In<Map<String, Value>>,
+    pub crash_control: In<Map<String, Value>>,
+    pub memory_management: In<Map<String, Value>>,
+    pub bios_reg: In<Map<String, Value>>,
+    pub os_reg: In<Map<String, Value>>,
+    pub cim: BTreeMap<String, In<Vec<Value>>>,
+    pub services: In<Vec<Svc>>,
+    pub programs: In<Vec<Prog>>,
+    pub hotfixes: In<Vec<Value>>,
+    pub verifier: In<String>,
+    pub bcdedit: In<String>,
+    pub reagentc: In<String>,
+    pub reagent_xml: In<String>,
+    pub device_installs: In<Vec<Change>>,
+    /// (free, total) bytes of the target's system volume, measured by `run`.
+    pub target_free: Option<(u64, u64)>,
+    /// Computer name of the target install (registry/ComputerName.json), useful offline.
+    pub target_host: Option<String>,
+}
+
+type Reader<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
+
+struct Loader<'a> {
+    env: &'a Env,
+    read: Reader<'a>,
+}
+
+impl Loader<'_> {
+    fn missing(&self, rel: &str, live_only: bool) -> String {
+        if let Some(b) = (self.read)(&format!("{rel}.error.txt")) {
+            let t = decode_text(&b);
+            let first = t
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .trim();
+            return format!(
+                "collector error ({rel}.error.txt): {}",
+                truncate(first, 160)
+            );
+        }
+        if live_only && self.env.offline {
+            format!(
+                "not available offline ({rel} is live-only: CIM/PowerShell/tools of the running OS)"
+            )
+        } else {
+            format!("{rel} not collected")
+        }
+    }
+
+    fn text(&self, rel: &str, live_only: bool) -> In<String> {
+        match (self.read)(rel) {
+            Some(b) => Ok(decode_text(&b)),
+            None => Err(self.missing(rel, live_only)),
+        }
+    }
+
+    fn json(&self, rel: &str, live_only: bool) -> In<Value> {
+        let t = self.text(rel, live_only)?;
+        let t = t.trim().trim_start_matches('\u{feff}').trim();
+        if t.is_empty() {
+            return Err(format!("{rel} is empty"));
+        }
+        serde_json::from_str(t).map_err(|e| format!("{rel} is malformed JSON: {e}"))
+    }
+
+    fn array(&self, rel: &str, live_only: bool) -> In<Vec<Value>> {
+        match self.json(rel, live_only)? {
+            Value::Array(a) => Ok(a),
+            Value::Null => Ok(Vec::new()),
+            Value::Object(o) => Ok(vec![Value::Object(o)]),
+            other => Err(format!(
+                "{rel}: expected a JSON array, got {}",
+                kind_of(&other)
+            )),
+        }
+    }
+
+    fn object(&self, rel: &str, live_only: bool) -> In<Map<String, Value>> {
+        match self.json(rel, live_only)? {
+            Value::Object(o) => Ok(o),
+            Value::Array(a) if a.len() == 1 && a[0].is_object() => {
+                Ok(a[0].as_object().cloned().unwrap_or_default())
+            }
+            other => Err(format!(
+                "{rel}: expected a JSON object, got {}",
+                kind_of(&other)
+            )),
+        }
+    }
+
+    fn typed<T: DeserializeOwned>(&self, rel: &str, live_only: bool) -> In<Vec<T>> {
+        Ok(self
+            .array(rel, live_only)?
+            .into_iter()
+            .filter_map(|v| serde_json::from_value(v).ok())
+            .collect())
+    }
+}
+
+fn kind_of(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
+}
+
+impl Inputs {
+    /// Load every input through `read(rel) -> bytes`. Never fails.
+    pub fn load(env: Env, read: Reader<'_>) -> Inputs {
+        let ld = Loader { env: &env, read };
+        let (events, events_malformed) = match ld.text(model::KEY_EVENTS_JSONL, false) {
+            Ok(t) => {
+                let (e, bad) = parse_events(&t);
+                (Ok(e), bad)
+            }
+            Err(e) => (Err(e), 0),
+        };
+
+        let srt_text = ld.text(SRT_TRAIL_TXT, false).ok();
+        let srt_text_present = srt_text.is_some();
+        let (srt, srt_source) = match ld.json(SRT_SESSIONS_JSON, false) {
+            Ok(v) => match serde_json::from_value::<SrtLog>(v) {
+                Ok(s) => (Ok(s), SRT_SESSIONS_JSON.to_string()),
+                Err(e) => (
+                    Err(format!("{SRT_SESSIONS_JSON} has an unexpected shape: {e}")),
+                    String::new(),
+                ),
+            },
+            Err(why) => match &srt_text {
+                Some(t) if !t.trim().is_empty() => (
+                    Ok(parse_srt_text(t)),
+                    format!("{SRT_TRAIL_TXT} (parsed here; {SRT_SESSIONS_JSON} missing)"),
+                ),
+                _ => (Err(why), String::new()),
+            },
+        };
+
+        let mut cim = BTreeMap::new();
+        for class in model::CIM_CLASSES {
+            cim.insert(class.to_string(), ld.array(&model::cim_path(class), true));
+        }
+
+        let device_installs = ld
+            .text(model::SETUPAPI_DEV_LOG, false)
+            .map(|t| parse_setupapi(&t));
+
+        let target_host = ld.object(REG_COMPUTER_NAME_JSON, false).ok().and_then(|m| {
+            gs_any(
+                &Value::Object(m),
+                &["ComputerName", "Hostname", "NV Hostname"],
+            )
+        });
+
+        Inputs {
+            target_host,
+            events,
+            events_malformed,
+            srt,
+            srt_source,
+            srt_text_present,
+            bootstat: ld.typed(model::BOOTSTAT_JSON, false),
+            dumps: ld.typed(model::DUMP_INVENTORY_JSON, false),
+            wer_dumps: ld.typed(WER_INVENTORY_JSON, false),
+            pending_reboot: ld.object(model::PENDING_REBOOT_JSON, false),
+            crash_control: ld.object(model::REG_CRASH_CONTROL_JSON, false),
+            memory_management: ld.object(model::REG_MEMORY_MANAGEMENT_JSON, false),
+            bios_reg: ld.object(model::REG_BIOS_JSON, false),
+            os_reg: ld.object(model::REG_OS_VERSION_JSON, false),
+            cim,
+            services: ld.typed(model::SERVICES_JSON, false),
+            programs: ld.typed(model::INSTALLED_PROGRAMS_JSON, false),
+            hotfixes: ld.array(model::HOTFIXES_JSON, false),
+            verifier: ld.text(model::VERIFIER_TXT, true),
+            bcdedit: ld.text(model::BCDEDIT_ENUM_ALL_TXT, false),
+            reagentc: ld.text(model::REAGENTC_INFO_TXT, false),
+            reagent_xml: ld.text(REAGENT_XML, false),
+            device_installs,
+            target_free: None,
+            env: env.clone(),
+        }
+    }
+
+    fn cim(&self, class: &str) -> Result<&[Value], String> {
+        match self.cim.get(class) {
+            Some(Ok(v)) => Ok(v),
+            Some(Err(e)) => Err(e.clone()),
+            None => Err(format!("{class} not loaded")),
+        }
+    }
+
+    /// Rows of a CIM class, or empty when missing.
+    fn cim_rows(&self, class: &str) -> &[Value] {
+        self.cim(class).unwrap_or(&[])
+    }
+}
+
+/// Parse key_events.jsonl; returns (events sorted by time, malformed line count).
+pub fn parse_events(text: &str) -> (Vec<Ev>, usize) {
+    let mut evs = Vec::new();
+    let mut bad = 0;
+    for line in text.lines() {
+        let l = line.trim().trim_start_matches('\u{feff}');
+        if l.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Value>(l) {
+            Ok(v) if v.is_object() => evs.push(Ev::from_value(&v)),
+            _ => bad += 1,
+        }
+    }
+    evs.sort_by_key(|e| e.time);
+    (evs, bad)
+}
+
+/// Minimal English SrtTrail.txt parser (fallback when boot.rs's srt_sessions.json is missing).
+pub fn parse_srt_text(t: &str) -> SrtLog {
+    let mut log = SrtLog::default();
+    let mut cur: Option<SrtSession> = None;
+    let mut pending: Option<(bool, String)> = None; // (is repair action, name)
+    let mut in_root = false;
+    let mut root_buf: Vec<String> = Vec::new();
+
+    fn flush_root(cur: &mut Option<SrtSession>, buf: &mut Vec<String>) {
+        if !buf.is_empty() {
+            cur.get_or_insert_with(SrtSession::default)
+                .root_causes
+                .push(buf.join(" "));
+            buf.clear();
+        }
+    }
+
+    for raw in t.lines() {
+        let l = raw.trim();
+        let low = l.to_ascii_lowercase();
+        if in_root {
+            if l.starts_with("---") {
+                continue;
+            }
+            if l.is_empty()
+                || low.starts_with("repair action")
+                || low.starts_with("session details")
+            {
+                if !(l.is_empty() && root_buf.is_empty()) {
+                    flush_root(&mut cur, &mut root_buf);
+                    in_root = false;
+                }
+                if l.is_empty() {
+                    continue;
+                }
+            } else {
+                root_buf.push(l.to_string());
+                continue;
+            }
+        }
+        if let Some(v) = kv(l, "Last successful boot time") {
+            log.last_successful_boot = Some(v);
+        } else if let Some(v) = kv(l, "Number of repair attempts") {
+            log.repair_attempts = v.trim().parse().ok();
+        } else if low.starts_with("session details") {
+            if let Some(s) = cur.take() {
+                log.sessions.push(s);
+            }
+            cur = Some(SrtSession::default());
+        } else if let Some(v) = kv(l, "System Disk") {
+            cur.get_or_insert_with(SrtSession::default).system_disk = Some(v);
+        } else if let Some(v) = kv(l, "Windows directory") {
+            cur.get_or_insert_with(SrtSession::default).windows_dir = Some(v);
+        } else if let Some(v) = kv(l, "AutoChk Run") {
+            cur.get_or_insert_with(SrtSession::default).autochk_run = Some(v);
+        } else if let Some(v) = kv(l, "Number of root causes") {
+            cur.get_or_insert_with(SrtSession::default).root_cause_count = v.trim().parse().ok();
+        } else if low.starts_with("root cause found") {
+            in_root = true;
+        } else if let Some(v) = kv(l, "Repair action") {
+            pending = Some((true, v));
+        } else if let Some(v) = kv(l, "Name") {
+            pending = Some((false, v));
+        } else if let Some(v) = kv(l, "Result")
+            && let Some((is_repair, name)) = pending.take()
+        {
+            let (result, code) = match v.to_ascii_lowercase().find("error code") {
+                Some(p) => {
+                    let code = v[p + "error code".len()..]
+                        .trim_start_matches([' ', '=', ':'])
+                        .trim()
+                        .to_string();
+                    (
+                        v[..p].trim().to_string(),
+                        (!code.is_empty()).then_some(code),
+                    )
+                }
+                None => (v.clone(), None),
+            };
+            let step = SrtStep {
+                name,
+                result,
+                error_code: code,
+            };
+            let s = cur.get_or_insert_with(SrtSession::default);
+            if is_repair {
+                s.repair_actions.push(step);
+            } else {
+                s.tests.push(step);
+            }
+        }
+    }
+    flush_root(&mut cur, &mut root_buf);
+    if let Some(s) = cur.take() {
+        log.sessions.push(s);
+    }
+    log
+}
+
+/// `Key: value` / `Key = value` (case-insensitive key), value trimmed, non-empty.
+fn kv(line: &str, key: &str) -> Option<String> {
+    let low = line.to_ascii_lowercase();
+    if !low.starts_with(&key.to_ascii_lowercase()) {
+        return None;
+    }
+    let rest = line[key.len()..].trim_start();
+    let rest = rest.strip_prefix(':').or_else(|| rest.strip_prefix('='))?;
+    let v = rest.trim();
+    (!v.is_empty()).then(|| v.to_string())
+}
+
+/// Device/driver installs from setupapi.dev.log (`>>>  [title]` + `>>>  Section start <time>`).
+pub fn parse_setupapi(t: &str) -> Vec<Change> {
+    let mut out = Vec::new();
+    let mut title: Option<String> = None;
+    for line in t.lines() {
+        let l = line.trim();
+        if let Some(rest) = l.strip_prefix(">>>") {
+            let rest = rest.trim();
+            if let Some(h) = rest.strip_prefix('[') {
+                let h = h.trim_end_matches(']').trim();
+                let low = h.to_ascii_lowercase();
+                title = (low.contains("install") && !low.contains("boot session"))
+                    .then(|| h.to_string());
+            } else if let Some(ts) = rest.strip_prefix("Section start")
+                && let Some(h) = title.take()
+                && let Some(time) = parse_time(ts.trim())
+            {
+                out.push(Change {
+                    time,
+                    day_only: false,
+                    local: true,
+                    kind: "device install",
+                    what: h,
+                });
+            }
+        }
+    }
+    out
+}
+
+// =============================================================================================
+// Derived facts
+// =============================================================================================
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Bsod {
+    #[serde(skip)]
+    pub time: Option<Timestamp>,
+    pub code: u32,
+    pub params: Vec<String>,
+    pub source: &'static str,
+    pub dump: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Kp41 {
+    pub time: Option<Timestamp>,
+    pub bugcheck: Option<u32>,
+    pub power_button: bool,
+    pub sleep: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct AppCrash {
+    pub time: Option<Timestamp>,
+    pub app: String,
+    pub module: String,
+    pub exception: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Whea {
+    pub time: Option<Timestamp>,
+    pub id: u32,
+    pub fatal: bool,
+    pub source: String,
+    pub etype: Option<String>,
+    pub component: Option<String>,
+    pub apic: Option<String>,
+    pub pcie: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Tev {
+    pub time: Option<Timestamp>,
+    pub provider: String,
+    pub id: u32,
+    pub what: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Facts {
+    pub bsods: Vec<Bsod>,
+    pub wer_bluescreen_dups: usize,
+    pub kp41: Vec<Kp41>,
+    pub e6008: Vec<Tev>,
+    pub app_crashes: Vec<AppCrash>,
+    pub app_hangs: Vec<Tev>,
+    pub whea: Vec<Whea>,
+    pub tdr: Vec<Tev>,
+    pub disk_events: Vec<Tev>,
+    pub volmgr: Vec<Tev>,
+    /// (event, Some(true) = errors found, Some(false) = no errors, None = unknown)
+    pub memdiag: Vec<(Tev, Option<bool>)>,
+    pub thermal: Vec<Tev>,
+    pub low_memory: Vec<Tev>,
+    pub service_crashes: Vec<Tev>,
+    pub pnp_load_failures: Vec<Tev>,
+    pub chkdsk: Vec<Tev>,
+    pub boots: usize,
+    pub clean_restarts: usize,
+    pub updates: Vec<Change>,
+    pub first_crash: Option<Timestamp>,
+    pub last_crash: Option<Timestamp>,
+}
+
+impl Facts {
+    pub fn build(i: &Inputs) -> Facts {
+        let mut f = Facts::default();
+        let Ok(evs) = &i.events else { return f };
+        let mut bug: Vec<Bsod> = Vec::new();
+        let mut wer: Vec<Bsod> = Vec::new();
+        for e in evs {
+            let p = e.prov();
+            let tev = |what: String| Tev {
+                time: e.time,
+                provider: e.provider.clone(),
+                id: e.id,
+                what,
+            };
+            match (p.as_str(), e.id) {
+                ("wer-systemerrorreporting" | "bugcheck", 1001) => {
+                    if let Some(b) = bsod_from_bugcheck(e) {
+                        bug.push(b);
+                    }
+                }
+                ("windows error reporting", 1001) => {
+                    if let Some(b) = bsod_from_wer(e) {
+                        wer.push(b);
+                    }
+                }
+                ("kernel-power", 41) => f.kp41.push(kp41_from(e)),
+                ("kernel-power", 125 | 137) => f.thermal.push(tev(short_text(e))),
+                ("eventlog", 6008) => {
+                    let when = [e.positional(1), e.positional(0)]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    f.e6008.push(tev(when));
+                }
+                ("application error", 1000) => f.app_crashes.push(app_crash_from(e)),
+                ("application hang", 1002) => {
+                    let app = e
+                        .get("AppName")
+                        .map(str::to_string)
+                        .or_else(|| e.positional(0).map(str::to_string))
+                        .or_else(|| e.msg_after("The program"))
+                        .unwrap_or_else(|| "?".into());
+                    f.app_hangs.push(tev(app));
+                }
+                ("whea-logger", _) => f.whea.push(whea_from(e)),
+                ("display", 4101) | ("nvlddmkm", _) | ("amdkmdag" | "amdkmdap" | "amdwddmg", _) => {
+                    f.tdr.push(tev(short_text(e)))
+                }
+                ("ntfs", 98) if !ntfs98_is_problem(e) => {}
+                ("disk", 7 | 51 | 153) | ("ntfs", 55 | 98 | 137) => {
+                    f.disk_events.push(tev(device_of(e)))
+                }
+                ("volmgr", 45 | 46 | 161) => f.volmgr.push(tev(device_of(e))),
+                ("memorydiagnostics-results", _) => {
+                    let text = e.all_text().to_ascii_lowercase();
+                    let res = if text.contains("no errors") {
+                        Some(false)
+                    } else if text.contains("error") {
+                        Some(true)
+                    } else {
+                        None
+                    };
+                    f.memdiag.push((tev(short_text(e)), res));
+                }
+                ("resource-exhaustion-detector", 2004) => f.low_memory.push(tev(short_text(e))),
+                ("service control manager", 7031 | 7034) => {
+                    let name = e
+                        .get("param1")
+                        .map(str::to_string)
+                        .or_else(|| e.positional(0).map(str::to_string))
+                        .or_else(|| {
+                            let m = &e.message;
+                            let a = m.find("The ")? + 4;
+                            let b = m[a..].find(" service")? + a;
+                            Some(m[a..b].to_string())
+                        })
+                        .unwrap_or_else(|| "?".into());
+                    f.service_crashes.push(tev(name));
+                }
+                ("kernel-pnp", 219) => {
+                    let d = e
+                        .get_any(&["DriverName", "Driver"])
+                        .map(str::to_string)
+                        .or_else(|| e.positional(1).map(str::to_string))
+                        .or_else(|| {
+                            e.msg_after("The driver")
+                                .and_then(|s| s.split_whitespace().next().map(str::to_string))
+                        })
+                        .unwrap_or_else(|| "?".into());
+                    f.pnp_load_failures.push(tev(d));
+                }
+                ("wininit" | "chkdsk", _) => f.chkdsk.push(tev(e.all_text())),
+                ("kernel-general", 12) => f.boots += 1,
+                ("user32", 1074) => f.clean_restarts += 1,
+                ("windowsupdateclient", 19 | 20) => {
+                    if let Some(t) = e.time {
+                        let title = e
+                            .get_any(&["updateTitle", "UpdateTitle"])
+                            .map(str::to_string)
+                            .or_else(|| e.positional(0).map(str::to_string))
+                            .or_else(|| e.msg_after("following update:"))
+                            .unwrap_or_else(|| "?".into());
+                        let kind = if e.id == 19 {
+                            "update installed"
+                        } else {
+                            "update FAILED"
+                        };
+                        f.updates.push(Change {
+                            time: t,
+                            day_only: false,
+                            local: false,
+                            kind,
+                            what: title,
+                        });
+                    }
+                }
+                ("servicing", 2) => {
+                    if let Some(t) = e.time {
+                        let pkg = e
+                            .get_any(&["PackageIdentifier", "Package"])
+                            .map(str::to_string)
+                            .or_else(|| e.positional(0).map(str::to_string))
+                            .unwrap_or_else(|| "?".into());
+                        f.updates.push(Change {
+                            time: t,
+                            day_only: false,
+                            local: false,
+                            kind: "package state change",
+                            what: pkg,
+                        });
+                    }
+                }
+                _ => {
+                    if e.channel.to_ascii_lowercase().contains("thermal") {
+                        f.thermal.push(tev(short_text(e)));
+                    }
+                }
+            }
+        }
+
+        // De-duplicate BSODs: BugCheck 1001 first, then WER BlueScreen, then Kernel-Power 41
+        // codes without either (the dump was probably not written).
+        const SAME_CRASH_SECS: i64 = 30 * 60;
+        let mut bsods = bug;
+        for w in wer {
+            if bsods
+                .iter()
+                .any(|b| b.code == w.code && near(b.time, w.time, SAME_CRASH_SECS))
+            {
+                f.wer_bluescreen_dups += 1;
+            } else {
+                bsods.push(w);
+            }
+        }
+        for k in &f.kp41 {
+            if let Some(c) = k.bugcheck
+                && c != 0
+                && !bsods
+                    .iter()
+                    .any(|b| b.code == c && near(b.time, k.time, SAME_CRASH_SECS))
+            {
+                bsods.push(Bsod {
+                    time: k.time,
+                    code: c,
+                    params: Vec::new(),
+                    source: "Kernel-Power 41",
+                    dump: None,
+                });
+            }
+        }
+        bsods.sort_by_key(|b| b.time);
+        f.bsods = bsods;
+
+        let crash_times = f
+            .bsods
+            .iter()
+            .map(|b| b.time)
+            .chain(f.kp41.iter().map(|k| k.time))
+            .chain(f.e6008.iter().map(|e| e.time))
+            .flatten();
+        for t in crash_times {
+            f.first_crash = Some(f.first_crash.map_or(t, |x| x.min(t)));
+            f.last_crash = Some(f.last_crash.map_or(t, |x| x.max(t)));
+        }
+        f
+    }
+
+    fn code_counts(&self) -> BTreeMap<u32, usize> {
+        let mut m = BTreeMap::new();
+        for b in &self.bsods {
+            *m.entry(normalize_code(b.code)).or_insert(0) += 1;
+        }
+        m
+    }
+
+    fn whea_fatal(&self) -> usize {
+        self.whea.iter().filter(|w| w.fatal).count()
+    }
+}
+
+/// Ntfs 98 is usually Informational "volume ... is healthy. No action is needed.": only a
+/// problem at Warning/Error level or when the text mentions corruption / a needed chkdsk.
+fn ntfs98_is_problem(e: &Ev) -> bool {
+    let text = e.all_text().to_ascii_lowercase();
+    if text.contains("is healthy") {
+        return false;
+    }
+    let lvl = e.level.trim().to_ascii_lowercase();
+    e.is_error_level()
+        || lvl == "warning"
+        || lvl == "3"
+        || ["corrupt", "chkdsk", "offline", "spot fix", "spotfix"]
+            .iter()
+            .any(|k| text.contains(k))
+}
+
+fn near(a: Option<Timestamp>, b: Option<Timestamp>, secs: i64) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => (a.as_second() - b.as_second()).abs() <= secs,
+        _ => false,
+    }
+}
+
+fn short_text(e: &Ev) -> String {
+    let m = e.message.trim();
+    if !m.is_empty() {
+        return truncate(m.lines().next().unwrap_or(""), 120);
+    }
+    let d = e
+        .data
+        .iter()
+        .take(4)
+        .map(|(k, v)| format!("{k}={}", truncate(v, 40)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    truncate(&d, 120)
+}
+
+/// `0x0000009f (0x1, 0x2, ...)` or `9f` → (code, params). Always hex.
+pub fn parse_bugcheck_text(s: &str) -> Option<(u32, Vec<String>)> {
+    let t = s.trim();
+    let end = t.find([' ', '(', ',', '.']).unwrap_or(t.len());
+    let tok = &t[..end];
+    let hex = strip_hex(tok).unwrap_or(tok);
+    if hex.is_empty() {
+        return None;
+    }
+    let code = u64::from_str_radix(hex, 16).ok()?;
+    let params = match (t.find('('), t.find(')')) {
+        (Some(a), Some(b)) if b > a => t[a + 1..b]
+            .split(',')
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    };
+    let code = (code & 0xFFFF_FFFF) as u32;
+    (code != 0).then_some((code, params))
+}
+
+fn bsod_from_bugcheck(e: &Ev) -> Option<Bsod> {
+    let from_data = e
+        .get_any(&["param1", "BugcheckCode"])
+        .or_else(|| e.positional(0))
+        .and_then(parse_bugcheck_text);
+    let from_msg = || {
+        let low = e.message.to_ascii_lowercase();
+        let p = low.find("bugcheck was:")? + "bugcheck was:".len();
+        parse_bugcheck_text(&e.message[p..])
+    };
+    let (code, params) = from_data.or_else(from_msg)?;
+    let dump = e
+        .get("param2")
+        .or_else(|| e.positional(1))
+        .filter(|s| s.to_ascii_lowercase().contains(".dmp"))
+        .map(str::to_string)
+        .or_else(|| {
+            let s = e.msg_after("dump was saved in")?;
+            let end = s
+                .to_ascii_lowercase()
+                .find(".dmp")
+                .map_or(s.len(), |p| p + 4);
+            Some(s[..end].trim_end_matches('.').to_string())
+        });
+    Some(Bsod {
+        time: e.time,
+        code,
+        params,
+        source: "BugCheck 1001",
+        dump,
+    })
+}
+
+fn bsod_from_wer(e: &Ev) -> Option<Bsod> {
+    let is_bs = e
+        .data
+        .iter()
+        .any(|(_, v)| v.trim().eq_ignore_ascii_case("BlueScreen"))
+        || e.message.contains("BlueScreen");
+    if !is_bs {
+        return None;
+    }
+    let pos = e.positional_all();
+    let idx = pos
+        .iter()
+        .position(|v| v.trim().eq_ignore_ascii_case("BlueScreen"));
+    // WER 1001 data: bucket, bucket type, event name, response, cab id, P1..P10.
+    // BlueScreen: P3 = stop code (hex, no 0x), P4..P7 = parameters.
+    let p3 = e
+        .get("P3")
+        .map(str::to_string)
+        .or_else(|| idx.and_then(|i| pos.get(i + 5)).map(|s| s.to_string()))
+        .or_else(|| e.msg_after("P3:"))?;
+    let (code, _) = parse_bugcheck_text(&p3)?;
+    let params = match idx {
+        Some(i) => (6..10)
+            .filter_map(|k| pos.get(i + k))
+            .map(|s| s.to_string())
+            .collect(),
+        None => Vec::new(),
+    };
+    Some(Bsod {
+        time: e.time,
+        code,
+        params,
+        source: "WER BlueScreen",
+        dump: None,
+    })
+}
+
+fn kp41_from(e: &Ev) -> Kp41 {
+    let num = |k: &str| e.get(k).and_then(hex_or_dec);
+    Kp41 {
+        time: e.time,
+        bugcheck: num("BugcheckCode").map(|c| (c & 0xFFFF_FFFF) as u32),
+        power_button: num("PowerButtonTimestamp").is_some_and(|v| v != 0),
+        sleep: num("SleepInProgress").is_some_and(|v| v != 0),
+    }
+}
+
+fn app_crash_from(e: &Ev) -> AppCrash {
+    let pick = |name: &str, idx: usize, label: &str| {
+        e.get(name)
+            .map(str::to_string)
+            .or_else(|| e.positional(idx).map(str::to_string))
+            .or_else(|| e.msg_after(label))
+            .unwrap_or_else(|| "?".into())
+    };
+    AppCrash {
+        time: e.time,
+        app: pick("AppName", 0, "Faulting application name"),
+        module: pick("ModuleName", 3, "Faulting module name"),
+        exception: pick("ExceptionCode", 6, "Exception code"),
+    }
+}
+
+fn whea_from(e: &Ev) -> Whea {
+    let source = e
+        .get("ErrorSource")
+        .map(|s| match hex_or_dec(s) {
+            Some(n) => whea_source_name(n).to_string(),
+            None => s.to_string(),
+        })
+        .or_else(|| e.msg_after("Error Source"))
+        .unwrap_or_else(|| "?".into());
+    let pcie = match (e.get("Bus"), e.get("Device"), e.get("Function")) {
+        (Some(b), Some(d), Some(f)) => {
+            let mut s = format!("PCI {b}:{d}.{f}");
+            if let (Some(v), Some(dv)) = (e.get("VendorID"), e.get("DeviceID")) {
+                s.push_str(&format!(" ven {v} dev {dv}"));
+            }
+            Some(s)
+        }
+        _ => e
+            .msg_after("Bus:Device:Function")
+            .map(|s| format!("PCI {s}")),
+    };
+    let fatal =
+        matches!(e.id, 1 | 18 | 20 | 46) || (e.is_error_level() && !matches!(e.id, 17 | 19 | 47));
+    Whea {
+        time: e.time,
+        id: e.id,
+        fatal,
+        source,
+        etype: e
+            .get("ErrorType")
+            .map(str::to_string)
+            .or_else(|| e.msg_after("Error Type")),
+        component: e.msg_after("Component"),
+        apic: e
+            .get("ApicId")
+            .map(str::to_string)
+            .or_else(|| e.msg_after("Processor APIC ID")),
+        pcie,
+    }
+}
+
+fn device_of(e: &Ev) -> String {
+    if let Some(d) = e.get_any(&["DriveName", "DeviceName", "VolumeName"]) {
+        return d.to_string();
+    }
+    if let Some(d) = e.positional(0)
+        && (d.starts_with('\\') || d.ends_with(':'))
+    {
+        return d.to_string();
+    }
+    let low = e.message.to_ascii_lowercase();
+    if let Some(p) = low.find("\\device\\") {
+        let rest = &e.message[p..];
+        let end = rest.find([',', ' ', '.']).unwrap_or(rest.len());
+        return rest[..end].to_string();
+    }
+    if let Some(v) = e.msg_after("on volume")
+        && let Some(tok) = v.split_whitespace().next()
+    {
+        return tok.to_string();
+    }
+    "?".into()
+}
+
+fn whea_source_name(n: u64) -> &'static str {
+    match n {
+        0 => "Machine Check Exception",
+        1 => "Corrected Machine Check",
+        2 => "Corrected Platform Error",
+        3 => "NMI",
+        4 => "PCI Express",
+        5 => "Generic",
+        6 => "INIT",
+        7 => "BOOT",
+        8 => "SCI Generic",
+        12 => "Generic v2",
+        13 => "SCI Generic v2",
+        14 => "BMC",
+        15 => "PMEM",
+        16 => "Device Driver",
+        _ => "other",
+    }
+}
+
+fn whea_id_meaning(id: u32) -> &'static str {
+    match id {
+        1 => "fatal hardware error",
+        17 => "corrected PCIe error",
+        18 => "FATAL machine check (CPU)",
+        19 => "corrected machine check (CPU/cache)",
+        20 => "FATAL PCIe error",
+        46 => "FATAL memory error",
+        47 => "corrected memory error",
+        _ => "hardware error event",
+    }
+}
+
+// =============================================================================================
+// Stop codes
+// =============================================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Cat {
+    Hw,
+    Ram,
+    Storage,
+    Gpu,
+    Driver,
+    Boot,
+    Verifier,
+    Other,
+}
+
+pub struct StopCode {
+    pub code: u32,
+    pub name: &'static str,
+    pub hint: &'static str,
+    /// Primary category first.
+    pub cats: &'static [Cat],
+}
+
+const fn sc(code: u32, name: &'static str, hint: &'static str, cats: &'static [Cat]) -> StopCode {
+    StopCode {
+        code,
+        name,
+        hint,
+        cats,
+    }
+}
+
+use Cat::{
+    Boot as CB, Driver as CD, Gpu as CG, Hw as CH, Other as CO, Ram as CR, Storage as CS,
+    Verifier as CV,
+};
+
+#[rustfmt::skip]
+pub const STOP_CODES: &[StopCode] = &[
+    sc(0x0A, "IRQL_NOT_LESS_OR_EQUAL", "driver touched invalid memory at high IRQL; bad driver, else RAM", &[CD, CR]),
+    sc(0x19, "BAD_POOL_HEADER", "pool corruption by a driver (AV/filter drivers common); RAM less likely", &[CD, CR]),
+    sc(0x1A, "MEMORY_MANAGEMENT", "RAM fault, XMP/EXPO instability, or memory-corrupting driver", &[CR, CD]),
+    sc(0x1E, "KMODE_EXCEPTION_NOT_HANDLED", "kernel driver exception; driver named in dump; RAM/OC if random", &[CD, CR]),
+    sc(0x24, "NTFS_FILE_SYSTEM", "NTFS corruption or failing disk; chkdsk /f, check SMART", &[CS]),
+    sc(0x3B, "SYSTEM_SERVICE_EXCEPTION", "driver exception (GPU, AV, anti-cheat common); RAM if varied", &[CD, CR]),
+    sc(0x3D, "INTERRUPT_EXCEPTION_NOT_HANDLED", "driver/hardware interrupt fault", &[CD]),
+    sc(0x4E, "PFN_LIST_CORRUPT", "RAM fault or a driver corrupting page lists", &[CR, CD]),
+    sc(0x50, "PAGE_FAULT_IN_NONPAGED_AREA", "bad driver/AV, or RAM; sometimes paging from a failing disk", &[CD, CR]),
+    sc(0x6B, "PROCESS1_INITIALIZATION_FAILED", "corrupt system files at boot; sfc/dism offline, chkdsk", &[CB, CS]),
+    sc(0x74, "BAD_SYSTEM_CONFIG_INFO", "SYSTEM registry hive or BCD corrupt", &[CB]),
+    sc(0x77, "KERNEL_STACK_INPAGE_ERROR", "paging read failed: disk/cable/controller, or RAM", &[CS, CR]),
+    sc(0x7A, "KERNEL_DATA_INPAGE_ERROR", "paging read failed: failing disk, SATA cable, controller (see param2)", &[CS, CR]),
+    sc(0x7B, "INACCESSIBLE_BOOT_DEVICE", "boot disk unreadable: storage driver/controller mode (AHCI/RAID/VMD), disk, FS", &[CS, CB]),
+    sc(0x7E, "SYSTEM_THREAD_EXCEPTION_NOT_HANDLED", "system thread exception in a driver (name in dump)", &[CD]),
+    sc(0x7F, "UNEXPECTED_KERNEL_MODE_TRAP", "CPU trap: overclock/undervolt, RAM, CPU; or kernel stack overflow", &[CH, CR]),
+    sc(0x80, "NMI_HARDWARE_FAILURE", "hardware NMI: RAM parity, PCIe card, chipset", &[CH]),
+    sc(0x8E, "KERNEL_MODE_EXCEPTION_NOT_HANDLED", "driver bug or RAM", &[CD, CR]),
+    sc(0x93, "INVALID_KERNEL_HANDLE", "driver closed an invalid handle", &[CD]),
+    sc(0x9C, "MACHINE_CHECK_EXCEPTION", "CPU-reported hardware error (older form of 0x124)", &[CH]),
+    sc(0x9F, "DRIVER_POWER_STATE_FAILURE", "driver hung in sleep/wake/power transition (network/USB/GPU/storage)", &[CD]),
+    sc(0xA0, "INTERNAL_POWER_ERROR", "power management/hibernation failure; hiberfile, disk space, driver", &[CD]),
+    sc(0xBE, "ATTEMPTED_WRITE_TO_READONLY_MEMORY", "driver bug", &[CD]),
+    sc(0xC2, "BAD_POOL_CALLER", "driver misused pool memory", &[CD]),
+    sc(0xC4, "DRIVER_VERIFIER_DETECTED_VIOLATION", "Driver Verifier caught a driver (verifier is ON)", &[CV, CD]),
+    sc(0xC5, "DRIVER_CORRUPTED_EXPOOL", "driver corrupted pool", &[CD]),
+    sc(0xC9, "DRIVER_VERIFIER_IOMANAGER_VIOLATION", "Driver Verifier I/O violation (verifier is ON)", &[CV, CD]),
+    sc(0xCA, "PNP_DETECTED_FATAL_ERROR", "PnP/driver failure", &[CD]),
+    sc(0xD1, "DRIVER_IRQL_NOT_LESS_OR_EQUAL", "driver bug (network/Wi-Fi/USB/AV common); name in dump", &[CD]),
+    sc(0xD5, "DRIVER_PAGE_FAULT_IN_FREED_SPECIAL_POOL", "driver use-after-free (verifier)", &[CD]),
+    sc(0xE2, "MANUALLY_INITIATED_CRASH", "crash triggered on purpose (keyboard/NMI button)", &[CO]),
+    sc(0xEA, "THREAD_STUCK_IN_DEVICE_DRIVER", "GPU driver/GPU hang", &[CG]),
+    sc(0xED, "UNMOUNTABLE_BOOT_VOLUME", "boot volume cannot mount: disk, cable, FS corruption; chkdsk /f", &[CS, CB]),
+    sc(0xEF, "CRITICAL_PROCESS_DIED", "critical process died: corrupt system files, disk errors, driver", &[CB, CS]),
+    sc(0xF4, "CRITICAL_OBJECT_TERMINATION", "critical process ended, usually disk I/O failure (SSD firmware, cable)", &[CS]),
+    sc(0xF7, "DRIVER_OVERRAN_STACK_BUFFER", "driver stack buffer overrun", &[CD]),
+    sc(0xFC, "ATTEMPTED_EXECUTE_OF_NOEXECUTE_MEMORY", "driver bug or memory corruption", &[CD, CR]),
+    sc(0x101, "CLOCK_WATCHDOG_TIMEOUT", "a CPU core stopped responding: CPU, OC/undervolt, BIOS; rarely a driver", &[CH]),
+    sc(0x109, "CRITICAL_STRUCTURE_CORRUPTION", "kernel code/data modified: bad driver (cheat/AV hooks) or RAM", &[CD, CR]),
+    sc(0x10D, "WDF_VIOLATION", "KMDF driver bug (often USB/peripheral drivers)", &[CD]),
+    sc(0x10E, "VIDEO_MEMORY_MANAGEMENT_INTERNAL", "GPU driver", &[CG]),
+    sc(0x113, "VIDEO_DXGKRNL_FATAL_ERROR", "graphics kernel/GPU driver", &[CG]),
+    sc(0x116, "VIDEO_TDR_FAILURE", "GPU driver could not recover from a hang: driver, GPU OC/heat, PSU", &[CG]),
+    sc(0x117, "VIDEO_TDR_TIMEOUT_DETECTED", "GPU hang (TDR)", &[CG]),
+    sc(0x119, "VIDEO_SCHEDULER_INTERNAL_ERROR", "GPU driver/scheduler", &[CG]),
+    sc(0x124, "WHEA_UNCORRECTABLE_ERROR", "fatal hardware error: CPU, RAM, OC/XMP/PBO, PSU, VRM/thermals", &[CH, CR]),
+    sc(0x127, "PAGE_NOT_ZERO", "RAM fault", &[CR]),
+    sc(0x12B, "FAULTY_HARDWARE_CORRUPTED_PAGE", "RAM fault", &[CR]),
+    sc(0x133, "DPC_WATCHDOG_VIOLATION", "driver stuck in DPC: storage (SSD firmware/storahci/iaStor), network, GPU", &[CD, CS]),
+    sc(0x139, "KERNEL_SECURITY_CHECK_FAILURE", "corrupted kernel structure: driver bug or RAM", &[CD, CR]),
+    sc(0x13A, "KERNEL_MODE_HEAP_CORRUPTION", "driver heap corruption (GPU/audio drivers common)", &[CD]),
+    sc(0x141, "VIDEO_ENGINE_TIMEOUT_DETECTED", "GPU engine timeout", &[CG]),
+    sc(0x144, "BUGCODE_USB3_DRIVER", "USB3 controller/device/driver", &[CD]),
+    sc(0x14F, "PDC_WATCHDOG_TIMEOUT", "modern standby component did not respond", &[CD]),
+    sc(0x154, "UNEXPECTED_STORE_EXCEPTION", "memory-compression store: SSD/disk or RAM, sometimes AV", &[CS, CR]),
+    sc(0x15F, "CONNECTED_STANDBY_WATCHDOG_TIMEOUT_LIVEDUMP", "modern standby driver hang", &[CD]),
+    sc(0x1C7, "STORE_DATA_STRUCTURE_CORRUPTION", "memory store corruption: RAM or disk", &[CR, CS]),
+    sc(0x1CA, "SYNTHETIC_WATCHDOG_TIMEOUT", "whole-system hang caught by watchdog (VBS/hypervisor, firmware)", &[CH]),
+    sc(0xC000021A, "STATUS_SYSTEM_PROCESS_TERMINATED", "csrss/winlogon died: corrupt system files, bad update", &[CB]),
+];
+
+/// `0x1000007E` → `0x7E` (the "extended" variants).
+fn normalize_code(code: u32) -> u32 {
+    if (0x1000_0000..0x2000_0000).contains(&code) && code & 0x0FFF_FFFF != 0 {
+        code & 0x0FFF_FFFF
+    } else {
+        code
+    }
+}
+
+pub fn stop_code(code: u32) -> Option<&'static StopCode> {
+    let c = normalize_code(code);
+    STOP_CODES.iter().find(|s| s.code == c)
+}
+
+fn code_str(code: u32) -> String {
+    format!("0x{code:X}")
+}
+
+fn code_name(code: u32) -> String {
+    match stop_code(code) {
+        Some(s) => format!("{} {}", code_str(code), s.name),
+        None => code_str(code),
+    }
+}
+
+// =============================================================================================
+// Startup Repair root causes
+// =============================================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RootCause {
+    CorruptFile(String),
+    Bugcheck(u32),
+    Patch,
+    Bcd,
+    Registry,
+    Disk,
+    Unspecified,
+    NoneFound,
+    Other,
+}
+
+pub fn classify_root_cause(rc: &str) -> RootCause {
+    let l = rc.to_ascii_lowercase();
+    if l.trim().is_empty() || l.contains("no root cause") || l.contains("root cause not found") {
+        return RootCause::NoneFound;
+    }
+    if (l.contains("boot critical file") || l.contains("corrupt") || l.contains("missing"))
+        && let Some(f) = file_token(rc)
+    {
+        return RootCause::CorruptFile(f);
+    }
+    if l.contains("bugcheck") {
+        let toks: Vec<&str> = rc.split_whitespace().collect();
+        for (n, t) in toks.iter().enumerate() {
+            if t.trim_end_matches([':', '.'])
+                .eq_ignore_ascii_case("bugcheck")
+                && let Some(next) = toks.get(n + 1)
+                && let Some((c, _)) = parse_bugcheck_text(next.trim_end_matches(['.', ',']))
+            {
+                return RootCause::Bugcheck(c);
+            }
+        }
+    }
+    if l.contains("patch") || l.contains("update") {
+        return RootCause::Patch;
+    }
+    if l.contains("boot configuration")
+        || l.contains("bcd")
+        || l.contains("boot manager")
+        || l.contains("os loader")
+    {
+        return RootCause::Bcd;
+    }
+    if l.contains("registry") {
+        return RootCause::Registry;
+    }
+    if l.contains("disk")
+        || l.contains("metadata")
+        || l.contains("file system")
+        || l.contains("boot sector")
+        || l.contains("volume")
+    {
+        return RootCause::Disk;
+    }
+    if l.contains("unspecified") {
+        return RootCause::Unspecified;
+    }
+    RootCause::Other
+}
+
+fn file_token(s: &str) -> Option<String> {
+    s.split_whitespace()
+        .map(|t| t.trim_matches(|c: char| "'\".,;:()[]".contains(c)))
+        .find(|t| {
+            let l = t.to_ascii_lowercase();
+            [".sys", ".dll", ".exe", ".efi", ".mui"]
+                .iter()
+                .any(|e| l.ends_with(e))
+        })
+        .map(|t| basename(t).to_string())
+}
+
+fn root_cause_hint(rc: &RootCause) -> Option<String> {
+    Some(match rc {
+        RootCause::CorruptFile(f) => format!(
+            "boot-critical file {f} is corrupt/missing. If it is third-party, rename it from the WinRE \
+             command prompt (e.g. ren C:\\Windows\\System32\\drivers\\{f} {f}.bak; letters differ in WinRE). \
+             If it is a Windows file: sfc /scannow /offbootdir=C:\\ /offwindir=C:\\Windows, and \
+             chkdsk C: /f (corruption often comes from the disk)."
+        ),
+        RootCause::Bugcheck(c) => format!(
+            "boot crashes with {}: {}",
+            code_name(*c),
+            stop_code(*c).map_or("see stop code", |s| s.hint)
+        ),
+        RootCause::Patch => "a recently installed update prevents startup: WinRE > Troubleshoot > \
+             Advanced options > Uninstall Updates (latest quality update first), or System Restore"
+            .into(),
+        RootCause::Bcd => "boot configuration (BCD/boot manager) broken: from WinRE cmd run \
+             bootrec /scanos, bootrec /rebuildbcd, or bcdboot C:\\Windows"
+            .into(),
+        RootCause::Registry => "registry hive corrupt: System Restore from WinRE; chkdsk /f; \
+             RegBack copies are empty since Win10 1803"
+            .into(),
+        RootCause::Disk => "disk/volume metadata problem: chkdsk C: /f /r from WinRE, check disk \
+             SMART health, reseat/replace the SATA/NVMe connection"
+            .into(),
+        RootCause::Unspecified => "generic 'something changed' (driver, update, setting): look at \
+             installs before the first failure; try Uninstall Updates / System Restore"
+            .into(),
+        RootCause::NoneFound | RootCause::Other => return None,
+    })
+}
+
+/// Common Win32 error codes seen in SrtTrail.
+fn win32_error_meaning(code: &str) -> Option<&'static str> {
+    Some(match hex_or_dec_lenient(code)? {
+        0x2 => "file not found",
+        0x3 => "path not found",
+        0x5 => "access denied",
+        0x13 => "media write protected",
+        0x15 => "device not ready",
+        0x17 => "data error (CRC): DISK READ FAILURE",
+        0x1F => "device not functioning",
+        0x32 => "not supported",
+        0x57 => "invalid parameter",
+        0x490 => "element not found",
+        0x45D => "I/O device error: disk/controller",
+        0x570 => "file or directory corrupt",
+        0x571 => "disk structure corrupt",
+        _ => return None,
+    })
+}
+
+fn is_disk_error_code(code: &str) -> bool {
+    matches!(
+        hex_or_dec_lenient(code),
+        Some(0x15 | 0x17 | 0x1F | 0x45D | 0x570 | 0x571)
+    )
+}
+
+// =============================================================================================
+// Analysis
+// =============================================================================================
+
+fn guarded(id: &'static str, f: impl FnOnce() -> CheckResult) -> CheckResult {
+    match panic::catch_unwind(AssertUnwindSafe(f)) {
+        Ok(r) => r,
+        Err(p) => {
+            let msg = p
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| p.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "panic".into());
+            CheckResult::unknown(id, "internal error in this check", msg)
+        }
+    }
+}
+
+pub fn analyze(i: &Inputs) -> Summary {
+    let f = Facts::build(i);
+    type CheckFn = fn(&Inputs, &Facts) -> CheckResult;
+    let plan: Vec<(&'static str, Vec<(&'static str, CheckFn)>)> = vec![
+        (
+            "BOOT FAILURES",
+            vec![
+                ("boot.startup_repair", check_srt),
+                ("boot.hives_bootstat", check_bootstat),
+                ("boot.winre_bcd", check_winre_bcd),
+                ("boot.chkdsk", check_boot_chkdsk),
+            ],
+        ),
+        (
+            "CRASH HISTORY",
+            vec![
+                ("crash.bsod", check_bsod),
+                ("crash.kernel_power_41", check_kp41),
+                ("crash.unexpected_shutdown_6008", check_6008),
+                ("crash.per_day", check_per_day),
+                ("crash.apps", check_app_crashes),
+                ("crash.services", check_service_crashes),
+            ],
+        ),
+        (
+            "HARDWARE SIGNALS",
+            vec![
+                ("hw.whea", check_whea),
+                ("hw.gpu_tdr", check_tdr),
+                ("hw.disk_events", check_disk_events),
+                ("hw.memory_diagnostic", check_memdiag),
+                ("hw.thermal", check_thermal),
+            ],
+        ),
+        (
+            "DUMP READINESS",
+            vec![
+                ("dump.config", check_dump_config),
+                ("dump.pagefile", check_pagefile),
+                ("dump.free_space", check_free_space),
+                ("dump.write_failures", check_dump_write_failures),
+                ("dump.present", check_dumps_present),
+            ],
+        ),
+        (
+            "STORAGE HEALTH",
+            vec![
+                ("storage.physical_disks", check_physical_disks),
+                ("storage.reliability", check_reliability),
+                ("storage.volumes", check_volumes),
+            ],
+        ),
+        ("MEMORY CONFIG", vec![("memory.modules", check_memory)]),
+        (
+            "DRIVERS",
+            vec![
+                ("drivers.problem_devices", check_problem_devices),
+                ("drivers.boot_load_failures", check_pnp_219),
+                ("drivers.third_party", check_third_party_drivers),
+                ("drivers.verifier", check_verifier),
+                ("drivers.recent_installs", check_recent_installs),
+            ],
+        ),
+        (
+            "SYSTEM",
+            vec![
+                ("system.os", check_os),
+                ("system.bios", check_bios),
+                ("system.uptime", check_uptime),
+                ("system.pending_reboot", check_pending_reboot),
+                ("system.defender", check_defender),
+                ("system.low_memory", check_low_memory),
+            ],
+        ),
+    ];
+    let sections: Vec<Section> = plan
+        .into_iter()
+        .map(|(title, checks)| Section {
+            title,
+            checks: checks
+                .into_iter()
+                .map(|(id, c)| guarded(id, || c(i, &f)))
+                .collect(),
+        })
+        .collect();
+
+    let mut counts = Counts::default();
+    for c in sections.iter().flat_map(|s| &s.checks) {
+        match c.status {
+            CheckStatus::Ok => counts.ok += 1,
+            CheckStatus::Warn => counts.warn += 1,
+            CheckStatus::Bad => counts.bad += 1,
+            CheckStatus::Unknown => counts.unknown += 1,
+        }
+    }
+    let (top_suspects, suspect_notes) = suspects(i, &f);
+    Summary {
+        tool: "crashlogs",
+        version: i.env.tool_version.clone(),
+        generated: fmt_ts(i.env.now),
+        window_start: fmt_ts(i.env.cutoff),
+        header: i.env.clone(),
+        counts,
+        target_host: i.target_host.clone(),
+        data_gaps: data_gaps(i),
+        sections,
+        top_suspects,
+        suspect_notes,
+    }
+}
+
+fn data_gaps(i: &Inputs) -> Vec<String> {
+    let mut g = Vec::new();
+    if let Err(e) = &i.events {
+        g.push(format!("key events: {e}"));
+    }
+    if i.events_malformed > 0 {
+        g.push(format!(
+            "key events: {} malformed line(s) skipped",
+            i.events_malformed
+        ));
+    }
+    let cim_missing = i.cim.values().filter(|c| c.is_err()).count();
+    if cim_missing == i.cim.len() && !i.cim.is_empty() {
+        g.push(if i.env.offline {
+            "no CIM data (offline mode): storage health, memory modules, problem devices, \
+             Defender, uptime are limited"
+                .to_string()
+        } else {
+            "no CIM data at all (PowerShell queries failed?)".to_string()
+        });
+    } else if cim_missing > 0 {
+        let names: Vec<&str> = i
+            .cim
+            .iter()
+            .filter(|(_, v)| v.is_err())
+            .map(|(k, _)| k.as_str())
+            .collect();
+        g.push(format!("CIM classes missing: {}", names.join(", ")));
+    }
+    if let Err(e) = &i.crash_control {
+        g.push(format!("crash dump settings: {e}"));
+    }
+    if let Err(e) = &i.dumps {
+        g.push(format!("dump inventory: {e}"));
+    }
+    if let Err(e) = &i.services {
+        g.push(format!("services/drivers: {e}"));
+    }
+    g
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1. Boot failures
+// ---------------------------------------------------------------------------------------------
+
+fn check_srt(i: &Inputs, _f: &Facts) -> CheckResult {
+    const ID: &str = "boot.startup_repair";
+    let srt = match &i.srt {
+        Ok(s) => s,
+        Err(why) => {
+            if why.contains("not collected") && collector_state(&i.env, &["boot"]) == Some(true) {
+                return CheckResult::new(
+                    ID,
+                    CheckStatus::Ok,
+                    "No Startup Repair log (SrtTrail.txt) found on the target",
+                )
+                .ev("Startup Repair has not run (or its log was removed)");
+            }
+            if why.contains("not collected") && collector_state(&i.env, &["boot"]).is_none() {
+                return CheckResult::unknown(
+                    ID,
+                    "Startup Repair log: boot collector did not run",
+                    why.clone(),
+                );
+            }
+            return CheckResult::unknown(ID, "Startup Repair log not available", why.clone());
+        }
+    };
+    let mut r = CheckResult::new(ID, CheckStatus::Ok, "");
+    r.push(format!(
+        "last successful boot: {}; repair attempts: {}; sessions: {}; source: {}",
+        srt.last_successful_boot.as_deref().unwrap_or("?"),
+        srt.repair_attempts.map_or("?".into(), |n| n.to_string()),
+        srt.sessions.len(),
+        i.srt_source
+    ));
+    if srt.sessions.is_empty() {
+        r.status = CheckStatus::Warn;
+        r.title = "SrtTrail.txt present but no repair sessions parsed".into();
+        r.push("the parser is English-only: on a non-English Windows read logs/srt/SrtTrail.txt directly");
+        return r;
+    }
+    // Group consecutive identical sessions (Startup Repair often repeats itself).
+    let mut groups: Vec<(usize, usize, &SrtSession)> = Vec::new();
+    for (n, s) in srt.sessions.iter().enumerate() {
+        if let Some(last) = groups.last_mut()
+            && last.2 == s
+        {
+            last.1 = n;
+            continue;
+        }
+        groups.push((n, n, s));
+    }
+    const MAX_GROUPS: usize = 6;
+    if groups.len() > MAX_GROUPS {
+        r.push(format!(
+            "({} older session group(s) omitted; see logs/srt/SrtTrail.txt)",
+            groups.len() - MAX_GROUPS
+        ));
+    }
+    let mut real_causes: Vec<String> = Vec::new();
+    let mut failed_repairs = 0;
+    for (_, _, s) in &groups {
+        for rc in &s.root_causes {
+            if classify_root_cause(rc) != RootCause::NoneFound && !real_causes.contains(rc) {
+                real_causes.push(rc.clone());
+            }
+        }
+        failed_repairs += s.repair_actions.iter().filter(|x| x.failed()).count();
+    }
+    for (a, b, s) in groups.iter().skip(groups.len().saturating_sub(MAX_GROUPS)) {
+        let label = if a == b {
+            format!("Session {}", a + 1)
+        } else {
+            format!("Sessions {}-{} (identical)", a + 1, b + 1)
+        };
+        r.push(format!(
+            "{label}: disk={} windir={} autochk={} root causes={}",
+            s.system_disk.as_deref().unwrap_or("?"),
+            s.windows_dir.as_deref().unwrap_or("?"),
+            s.autochk_run.as_deref().unwrap_or("?"),
+            s.root_cause_count
+                .map_or_else(|| s.root_causes.len().to_string(), |n| n.to_string())
+        ));
+        for rc in &s.root_causes {
+            r.push(format!("  ROOT CAUSE: {rc}"));
+            if let Some(h) = root_cause_hint(&classify_root_cause(rc)) {
+                r.push(format!("    -> {h}"));
+            }
+        }
+        let failed: Vec<String> = s
+            .tests
+            .iter()
+            .filter(|t| t.failed())
+            .map(SrtStep::describe)
+            .collect();
+        if !failed.is_empty() {
+            r.push(format!("  failed tests: {}", failed.join("; ")));
+        }
+        if !s.repair_actions.is_empty() {
+            let acts: Vec<String> = s.repair_actions.iter().map(SrtStep::describe).collect();
+            r.push(format!("  repair actions: {}", acts.join("; ")));
+        }
+    }
+    if !real_causes.is_empty() || failed_repairs > 0 {
+        r.status = CheckStatus::Bad;
+        r.title = match real_causes.first() {
+            Some(c) => format!(
+                "Startup Repair failed ({} session(s)); root cause: {}",
+                srt.sessions.len(),
+                truncate(c, 160)
+            ),
+            None => format!(
+                "Startup Repair failed ({} session(s)), {failed_repairs} failed repair action(s)",
+                srt.sessions.len()
+            ),
+        };
+    } else {
+        r.status = CheckStatus::Warn;
+        r.title = format!(
+            "Startup Repair ran {} session(s) but found no root cause",
+            srt.sessions.len()
+        );
+    }
+    if !i.env.offline
+        && let Some(t) = srt.last_successful_boot.as_deref().and_then(parse_time)
+        && t < i.env.cutoff
+    {
+        r.status = r.status.min(CheckStatus::Warn);
+        r.push(format!(
+            "note: the last successful boot before these repairs is older than the {}-day window; \
+             this may be an old incident",
+            i.env.days
+        ));
+    }
+    r
+}
+
+fn check_bootstat(i: &Inputs, _f: &Facts) -> CheckResult {
+    const ID: &str = "boot.hives_bootstat";
+    let entries = match &i.bootstat {
+        Ok(e) => e,
+        Err(why) => {
+            return CheckResult::unknown(
+                ID,
+                "bootstat.dat / registry hive metadata not available",
+                why.clone(),
+            );
+        }
+    };
+    if entries.is_empty() {
+        return CheckResult::unknown(
+            ID,
+            "bootstat.dat / registry hive metadata: no entries",
+            "boot/bootstat.json is empty",
+        );
+    }
+    let mut r = CheckResult::new(ID, CheckStatus::Ok, "");
+    let mut problems = 0;
+    let mut unavailable = 0;
+    let soon = add_secs(i.env.now, 86_400);
+    let ancient = ts_from_civil(2000, 1, 1, 0, 0, 0).unwrap_or(Timestamp::UNIX_EPOCH);
+    for e in entries {
+        let note_l = e.note.to_ascii_lowercase();
+        let path_l = e.source.to_ascii_lowercase();
+        let not_found = note_l.starts_with("not found");
+        let meta_unavail = note_l.starts_with("metadata unavailable");
+        if meta_unavail {
+            unavailable += 1;
+        }
+        let regback = path_l.contains("regback");
+        let mut flags: Vec<String> = Vec::new();
+        let mut sev = CheckStatus::Ok;
+        if !not_found && !meta_unavail && e.bytes == Some(0) && !regback {
+            flags.push("ZERO BYTES (corrupt/emptied)".into());
+            sev = CheckStatus::Bad;
+        }
+        if let Some(t) = e.mtime() {
+            if t > soon {
+                flags.push("mtime in the FUTURE (RTC/CMOS battery?)".into());
+                sev = sev.max(CheckStatus::Warn);
+            } else if t < ancient {
+                flags.push("mtime before 2000 (RTC/CMOS battery?)".into());
+                sev = sev.max(CheckStatus::Warn);
+            }
+        }
+        if !e.note.is_empty() {
+            let corrupt_note = !not_found
+                && !meta_unavail
+                && !regback
+                && [
+                    "empty",
+                    "small",
+                    "future",
+                    "corrupt",
+                    "<2000",
+                    "before 2000",
+                ]
+                .iter()
+                .any(|k| note_l.contains(k));
+            if corrupt_note {
+                sev = sev.max(CheckStatus::Warn);
+            }
+            flags.push(format!("note: {}", e.note));
+        }
+        if sev > CheckStatus::Ok {
+            problems += 1;
+            r.raise(sev);
+        }
+        let line = format!(
+            "{} {} bytes, modified {}{}",
+            short_windows_path(&e.source),
+            e.bytes.map_or("?".into(), |b| b.to_string()),
+            e.mtime().map_or_else(|| or_q(&e.modified), fmt_ts),
+            if flags.is_empty() {
+                String::new()
+            } else {
+                format!("  [{}]", flags.join("; "))
+            }
+        );
+        if sev > CheckStatus::Ok || path_l.ends_with("bootstat.dat") || entries.len() <= 12 {
+            r.push(line);
+        }
+    }
+    if unavailable == entries.len() {
+        return CheckResult::unknown(
+            ID,
+            "bootstat.dat / registry hive metadata unavailable",
+            "all entries say 'metadata unavailable' (run elevated)",
+        );
+    }
+    r.title = if problems == 0 {
+        format!(
+            "bootstat.dat and {} registry hive file(s) look sane",
+            entries.len().saturating_sub(1)
+        )
+    } else {
+        format!("{problems} boot/registry hive file(s) look damaged or have odd timestamps")
+    };
+    r
+}
+
+fn check_winre_bcd(i: &Inputs, _f: &Facts) -> CheckResult {
+    const ID: &str = "boot.winre_bcd";
+    if i.bcdedit.is_err() && i.reagentc.is_err() && i.reagent_xml.is_err() {
+        return CheckResult::unknown(
+            ID,
+            "BCD / WinRE status not available",
+            i.bcdedit.clone().err().unwrap_or_default(),
+        );
+    }
+    let mut r = CheckResult::new(ID, CheckStatus::Ok, "");
+    let mut parts: Vec<String> = Vec::new();
+    // WinRE: reagentc text (live) or ReAgent.xml (offline).
+    let mut winre: Option<bool> = None;
+    if let Ok(t) = &i.reagentc {
+        for l in t.lines() {
+            let low = l.to_ascii_lowercase();
+            if low.contains("windows re status") {
+                let v = l
+                    .split(':')
+                    .nth(1)
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                winre = if v.starts_with("enabled") {
+                    Some(true)
+                } else if v.starts_with("disabled") {
+                    Some(false)
+                } else {
+                    None
+                };
+            }
+        }
+    }
+    if winre.is_none()
+        && let Ok(x) = &i.reagent_xml
+    {
+        winre = reagent_xml_enabled(x);
+    }
+    match winre {
+        Some(true) => parts.push("WinRE enabled".into()),
+        Some(false) => {
+            parts.push("WinRE DISABLED".into());
+            r.raise(CheckStatus::Warn);
+            r.push("WinRE disabled: no Automatic Repair / Advanced options; enable with reagentc /enable");
+        }
+        None => parts.push("WinRE status unknown".into()),
+    }
+    if let Ok(t) = &i.bcdedit {
+        let low = t.to_ascii_lowercase();
+        if low.contains("could not be opened") || low.contains("cannot find the") {
+            r.raise(CheckStatus::Bad);
+            r.push("bcdedit: the boot configuration data store could not be opened (BCD missing/corrupt)");
+            parts.push("BCD unreadable".into());
+        } else {
+            let loaders = bcd_loaders(t);
+            parts.push(format!("{} Windows Boot Loader entr(ies)", loaders.len()));
+            if loaders.is_empty() && low.contains("windows boot manager") {
+                r.raise(CheckStatus::Warn);
+                r.push("no Windows Boot Loader entry in the BCD");
+            }
+            for (ident, props) in &loaders {
+                let get = |k: &str| {
+                    props
+                        .iter()
+                        .find(|(pk, _)| pk.eq_ignore_ascii_case(k))
+                        .map(|(_, v)| v.as_str())
+                };
+                let dev = get("device").unwrap_or("?");
+                let osdev = get("osdevice").unwrap_or("?");
+                r.push(format!(
+                    "loader {ident}: device={dev} osdevice={osdev} path={} recoveryenabled={} bootstatuspolicy={}",
+                    get("path").unwrap_or("?"),
+                    get("recoveryenabled").unwrap_or("-"),
+                    get("bootstatuspolicy").unwrap_or("-")
+                ));
+                if dev.eq_ignore_ascii_case("unknown") || osdev.eq_ignore_ascii_case("unknown") {
+                    r.raise(CheckStatus::Bad);
+                    r.push(format!("loader {ident}: device is 'unknown' -> BCD points to a missing partition (bcdboot C:\\Windows)"));
+                }
+                if get("recoveryenabled").is_some_and(|v| v.eq_ignore_ascii_case("no")) {
+                    r.raise(CheckStatus::Warn);
+                    r.push(format!(
+                        "loader {ident}: recoveryenabled No (Automatic Repair turned off)"
+                    ));
+                }
+            }
+        }
+    } else if let Err(e) = &i.bcdedit {
+        r.push(format!("bcdedit: {e}"));
+    }
+    r.title = parts.join("; ");
+    if r.status == CheckStatus::Ok && winre.is_none() && i.bcdedit.is_err() {
+        r.status = CheckStatus::Unknown;
+    }
+    r
+}
+
+/// WinRE enabled per ReAgent.xml (`<InstallState state="1"/>`, non-empty `<WinreBCD id=...>`).
+pub fn reagent_xml_enabled(x: &str) -> Option<bool> {
+    let attr = |tag: &str, name: &str| -> Option<String> {
+        let p = x.find(&format!("<{tag}"))?;
+        let rest = &x[p..];
+        let end = rest.find('>')?;
+        let el = &rest[..end];
+        let a = el.find(&format!("{name}=\""))? + name.len() + 2;
+        let b = el[a..].find('"')? + a;
+        Some(el[a..b].to_string())
+    };
+    if let Some(s) = attr("InstallState", "state") {
+        return Some(s.trim() == "1");
+    }
+    attr("WinreBCD", "id").map(|id| {
+        let id = id.trim();
+        !id.is_empty() && id != "{00000000-0000-0000-0000-000000000000}"
+    })
+}
+
+/// Windows Boot Loader sections of `bcdedit /enum all`: (identifier, properties).
+fn bcd_loaders(t: &str) -> Vec<(String, Vec<(String, String)>)> {
+    let lines: Vec<&str> = t.lines().collect();
+    let mut out = Vec::new();
+    let mut n = 0;
+    while n < lines.len() {
+        let is_header = lines
+            .get(n + 1)
+            .is_some_and(|l| l.trim_start().starts_with("---"))
+            && lines[n].trim().eq_ignore_ascii_case("Windows Boot Loader");
+        if !is_header {
+            n += 1;
+            continue;
+        }
+        let mut props = Vec::new();
+        n += 2;
+        while n < lines.len() && !lines[n].trim().is_empty() {
+            let l = lines[n].trim();
+            let mut it = l.splitn(2, char::is_whitespace);
+            let k = it.next().unwrap_or("").to_string();
+            let v = it.next().unwrap_or("").trim().to_string();
+            props.push((k, v));
+            n += 1;
+        }
+        let ident = props
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("identifier"))
+            .map_or("?".to_string(), |(_, v)| v.clone());
+        out.push((ident, props));
+    }
+    out
+}
+
+fn check_boot_chkdsk(i: &Inputs, f: &Facts) -> CheckResult {
+    const ID: &str = "boot.chkdsk";
+    if let Err(e) = &i.events {
+        return CheckResult::unknown(ID, "boot-time chkdsk results not available", e.clone());
+    }
+    if f.chkdsk.is_empty() {
+        return CheckResult::new(
+            ID,
+            CheckStatus::Ok,
+            "No boot-time chkdsk results in the window",
+        );
+    }
+    let mut r = CheckResult::new(
+        ID,
+        CheckStatus::Ok,
+        format!("{} chkdsk result event(s)", f.chkdsk.len()),
+    );
+    for c in f.chkdsk.iter().rev().take(8) {
+        let low = c.what.to_ascii_lowercase();
+        let bad_kb = bad_sector_kb(&low);
+        let fixed = [
+            "made corrections",
+            "found problems",
+            "corrupt",
+            "repaired",
+            "fixed",
+        ]
+        .iter()
+        .any(|k| low.contains(k));
+        let mut tags = Vec::new();
+        if bad_kb.is_some_and(|k| k > 0) {
+            r.raise(CheckStatus::Bad);
+            tags.push(format!("{} KB in BAD SECTORS", bad_kb.unwrap_or(0)));
+        }
+        if fixed {
+            r.raise(CheckStatus::Warn);
+            tags.push("found/fixed problems".to_string());
+        }
+        r.push(format!(
+            "{} {} {}{}",
+            fmt_opt_ts(c.time),
+            c.provider,
+            c.id,
+            if tags.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", tags.join(", "))
+            }
+        ));
+    }
+    if r.status > CheckStatus::Ok {
+        r.title = format!(
+            "{} chkdsk result event(s); file system problems were found",
+            f.chkdsk.len()
+        );
+    }
+    r
+}
+
+fn bad_sector_kb(low: &str) -> Option<u64> {
+    let p = low.find("kb in bad sectors")?;
+    let before = low[..p].trim_end();
+    let start = before
+        .rfind(|c: char| !(c.is_ascii_digit() || c == ',' || c == '.'))
+        .map_or(0, |x| x + 1);
+    before[start..].replace([',', '.'], "").parse().ok()
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2. Crash history
+// ---------------------------------------------------------------------------------------------
+
+fn events_unknown(id: &'static str, title: &str, i: &Inputs) -> Option<CheckResult> {
+    i.events
+        .as_ref()
+        .err()
+        .map(|e| CheckResult::unknown(id, format!("{title}: event data not available"), e.clone()))
+}
+
+fn check_bsod(i: &Inputs, f: &Facts) -> CheckResult {
+    const ID: &str = "crash.bsod";
+    if let Some(u) = events_unknown(ID, "BSODs", i) {
+        return u;
+    }
+    if f.bsods.is_empty() {
+        return CheckResult::new(
+            ID,
+            CheckStatus::Ok,
+            "No BSODs (BugCheck 1001 / WER BlueScreen / Kernel-Power 41 code) in the window",
+        );
+    }
+    let counts = f.code_counts();
+    let mut by: Vec<(u32, usize)> = counts.into_iter().collect();
+    by.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let title_codes: Vec<String> = by
+        .iter()
+        .take(4)
+        .map(|(c, n)| format!("{} x{n}", code_name(*c)))
+        .collect();
+    let mut r = CheckResult::new(
+        ID,
+        CheckStatus::Bad,
+        format!("{} BSOD(s): {}", f.bsods.len(), title_codes.join(", ")),
+    );
+    for (c, n) in &by {
+        let times: Vec<Option<Timestamp>> = f
+            .bsods
+            .iter()
+            .filter(|b| normalize_code(b.code) == *c)
+            .map(|b| b.time)
+            .collect();
+        r.push(format!(
+            "{} x{n} ({}): {}",
+            code_name(*c),
+            span(&times),
+            stop_code(*c).map_or("unlisted stop code; look it up / analyse the dump", |s| s
+                .hint)
+        ));
+    }
+    let from_kp = f
+        .bsods
+        .iter()
+        .filter(|b| b.source == "Kernel-Power 41")
+        .count();
+    if from_kp > 0 {
+        r.push(format!(
+            "{from_kp} BSOD(s) known only from Kernel-Power 41 (no BugCheck 1001): the dump was probably NOT written"
+        ));
+    }
+    if f.wer_bluescreen_dups > 0 {
+        r.push(format!(
+            "({} WER BlueScreen report(s) matched BugCheck events and were not double-counted)",
+            f.wer_bluescreen_dups
+        ));
+    }
+    r.push("timeline (newest last):".to_string());
+    let skip = f.bsods.len().saturating_sub(15);
+    if skip > 0 {
+        r.push(format!("  ({skip} older omitted)"));
+    }
+    for b in f.bsods.iter().skip(skip) {
+        let params = if b.params.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", b.params.join(", "))
+        };
+        r.push(format!(
+            "  {} {}{params} [{}]{}",
+            fmt_opt_ts(b.time),
+            code_str(b.code),
+            b.source,
+            b.dump
                 .as_deref()
-                .map(|e| format!(": {e}"))
+                .map(|d| format!(" dump: {d}"))
                 .unwrap_or_default()
         ));
     }
-    ctx.write_text(SUMMARY_TXT, &s)?;
-    ctx.write_json(
-        SUMMARY_JSON,
-        &json!({
-            "placeholder": true,
-            "mode": if ctx.target.is_offline() { "offline" } else { "live" },
-            "detection_error": ctx.detection.error,
-            "checks": [],
+    r
+}
+
+fn check_kp41(i: &Inputs, f: &Facts) -> CheckResult {
+    const ID: &str = "crash.kernel_power_41";
+    if let Some(u) = events_unknown(ID, "Kernel-Power 41", i) {
+        return u;
+    }
+    if f.kp41.is_empty() {
+        return CheckResult::new(
+            ID,
+            CheckStatus::Ok,
+            "No unexpected reboots (Kernel-Power 41) in the window",
+        );
+    }
+    let with_code = f
+        .kp41
+        .iter()
+        .filter(|k| k.bugcheck.is_some_and(|c| c != 0))
+        .count();
+    let forced = f
+        .kp41
+        .iter()
+        .filter(|k| k.power_button && k.bugcheck.is_none_or(|c| c == 0))
+        .count();
+    let unknown_code = f.kp41.iter().filter(|k| k.bugcheck.is_none()).count();
+    let hard = f
+        .kp41
+        .iter()
+        .filter(|k| k.bugcheck == Some(0) && !k.power_button)
+        .count();
+    let mut r = CheckResult::new(
+        ID,
+        if hard >= 2 || f.kp41.len() >= 3 {
+            CheckStatus::Bad
+        } else {
+            CheckStatus::Warn
+        },
+        format!(
+            "{} unexpected reboot(s): {with_code} after a bugcheck, {hard} with BugcheckCode 0 (power loss / hard hang), {forced} forced power-off",
+            f.kp41.len()
+        ),
+    );
+    if hard > 0 {
+        r.push("BugcheckCode 0 without power button = the PC lost power or reset itself with no BSOD: PSU, power, thermals, hard hang, or BIOS OC/undervolt");
+    }
+    if forced > 0 {
+        r.push("PowerButtonTimestamp != 0 = someone held the power button: the system had frozen");
+    }
+    if unknown_code > 0 {
+        r.push(format!("{unknown_code} event(s) without BugcheckCode data"));
+    }
+    let skip = f.kp41.len().saturating_sub(15);
+    if skip > 0 {
+        r.push(format!("({skip} older omitted)"));
+    }
+    for k in f.kp41.iter().skip(skip) {
+        r.push(format!(
+            "  {} code={}{}{}",
+            fmt_opt_ts(k.time),
+            k.bugcheck.map_or("?".into(), code_str),
+            if k.power_button { " POWER-BUTTON" } else { "" },
+            if k.sleep { " during-sleep" } else { "" }
+        ));
+    }
+    r
+}
+
+fn check_6008(i: &Inputs, f: &Facts) -> CheckResult {
+    const ID: &str = "crash.unexpected_shutdown_6008";
+    if let Some(u) = events_unknown(ID, "EventLog 6008", i) {
+        return u;
+    }
+    if f.e6008.is_empty() {
+        return CheckResult::new(
+            ID,
+            CheckStatus::Ok,
+            "No 'previous shutdown was unexpected' (EventLog 6008) events",
+        );
+    }
+    let mut r = CheckResult::new(
+        ID,
+        CheckStatus::Warn,
+        format!("{} unexpected shutdown(s) (EventLog 6008)", f.e6008.len()),
+    );
+    let skip = f.e6008.len().saturating_sub(15);
+    if skip > 0 {
+        r.push(format!("({skip} older omitted)"));
+    }
+    for e in f.e6008.iter().skip(skip) {
+        r.push(format!(
+            "  logged {}; shutdown was at {} (local time)",
+            fmt_opt_ts(e.time),
+            or_q(&e.what)
+        ));
+    }
+    r
+}
+
+fn check_per_day(i: &Inputs, f: &Facts) -> CheckResult {
+    const ID: &str = "crash.per_day";
+    if let Some(u) = events_unknown(ID, "crash frequency", i) {
+        return u;
+    }
+    #[derive(Default)]
+    struct Day {
+        bsod: usize,
+        kp41: usize,
+        e6008: usize,
+        app: usize,
+        whea: usize,
+        tdr: usize,
+    }
+    let mut days: BTreeMap<i64, Day> = BTreeMap::new();
+    let mut add = |t: Option<Timestamp>, g: fn(&mut Day)| {
+        if let Some(t) = t {
+            g(days.entry(t.as_second().div_euclid(86_400)).or_default());
+        }
+    };
+    f.bsods.iter().for_each(|b| add(b.time, |d| d.bsod += 1));
+    f.kp41.iter().for_each(|k| add(k.time, |d| d.kp41 += 1));
+    f.e6008.iter().for_each(|e| add(e.time, |d| d.e6008 += 1));
+    f.app_crashes
+        .iter()
+        .for_each(|a| add(a.time, |d| d.app += 1));
+    f.whea.iter().for_each(|w| add(w.time, |d| d.whea += 1));
+    f.tdr.iter().for_each(|t| add(t.time, |d| d.tdr += 1));
+    if days.is_empty() {
+        return CheckResult::new(ID, CheckStatus::Ok, "No crash-type events in the window");
+    }
+    let crash_days: Vec<(&i64, usize)> = days
+        .iter()
+        .map(|(k, d)| (k, d.bsod.max(d.kp41).max(d.e6008)))
+        .filter(|(_, n)| *n > 0)
+        .collect();
+    let worst = crash_days.iter().max_by_key(|x| x.1);
+    let mut r = CheckResult::new(
+        ID,
+        CheckStatus::Ok,
+        match worst {
+            Some((d, n)) => format!(
+                "{} day(s) with system crashes/unexpected reboots; worst {} ({n})",
+                crash_days.len(),
+                fmt_day_num(**d)
+            ),
+            None => "No system crashes; only app/hardware events (per day below)".to_string(),
+        },
+    );
+    if worst.is_some_and(|w| w.1 >= 3) || crash_days.len() >= 5 {
+        r.status = CheckStatus::Warn;
+    }
+    r.push("  date (UTC)   BSOD  KP41  6008   app  WHEA   TDR".to_string());
+    let skip = days.len().saturating_sub(31);
+    for (d, c) in days.iter().skip(skip) {
+        r.push(format!(
+            "  {}  {:>4}  {:>4}  {:>4}  {:>4}  {:>4}  {:>4}",
+            fmt_day_num(*d),
+            c.bsod,
+            c.kp41,
+            c.e6008,
+            c.app,
+            c.whea,
+            c.tdr
+        ));
+    }
+    r
+}
+
+fn check_app_crashes(i: &Inputs, f: &Facts) -> CheckResult {
+    const ID: &str = "crash.apps";
+    if let Some(u) = events_unknown(ID, "app crashes", i) {
+        return u;
+    }
+    let wer_dumps = i.wer_dumps.as_ref().map_or(0, Vec::len);
+    if f.app_crashes.is_empty() && f.app_hangs.is_empty() {
+        let mut r = CheckResult::new(
+            ID,
+            CheckStatus::Ok,
+            "No application crashes (Application Error 1000) or hangs (1002)",
+        );
+        if wer_dumps > 0 {
+            r.push(format!(
+                "{wer_dumps} WER/CrashDumps dump file(s) present (wer/inventory.json)"
+            ));
+        }
+        return r;
+    }
+    // Group by faulting module (case-insensitive).
+    let mut by_mod: BTreeMap<String, (String, Vec<&AppCrash>)> = BTreeMap::new();
+    for c in &f.app_crashes {
+        by_mod
+            .entry(c.module.to_ascii_lowercase())
+            .or_insert_with(|| (c.module.clone(), Vec::new()))
+            .1
+            .push(c);
+    }
+    let mut mods: Vec<&(String, Vec<&AppCrash>)> = by_mod.values().collect();
+    mods.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
+    let mut r = CheckResult::new(
+        ID,
+        if f.app_crashes.len() >= 5 {
+            CheckStatus::Warn
+        } else {
+            CheckStatus::Ok
+        },
+        format!(
+            "{} app crash(es) in {} faulting module(s), {} hang(s)",
+            f.app_crashes.len(),
+            mods.len(),
+            f.app_hangs.len()
+        ),
+    );
+    const SYSTEM_DLLS: &[&str] = &[
+        "ntdll.dll",
+        "kernelbase.dll",
+        "ucrtbase.dll",
+        "msvcrt.dll",
+        "kernel32.dll",
+    ];
+    for (name, list) in mods.iter().take(10) {
+        let apps = top_counts(list.iter().map(|c| c.app.clone()));
+        let exc = top_counts(list.iter().map(|c| c.exception.clone()));
+        r.push(format!(
+            "{name} x{}: apps {}; exceptions {}",
+            list.len(),
+            fmt_counts(&apps, 4),
+            fmt_counts(&exc, 3)
+        ));
+        if SYSTEM_DLLS.contains(&name.to_ascii_lowercase().as_str()) && apps.len() >= 3 {
+            r.raise(CheckStatus::Warn);
+            r.push(format!(
+                "  {name} crashes in {} different apps: system-wide instability (RAM/OC) or a shared injected DLL",
+                apps.len()
+            ));
+        }
+    }
+    if mods.len() > 10 {
+        r.push(format!("(+{} more modules)", mods.len() - 10));
+    }
+    if !f.app_hangs.is_empty() {
+        let hangs = top_counts(f.app_hangs.iter().map(|h| h.what.clone()));
+        r.push(format!("hangs: {}", fmt_counts(&hangs, 6)));
+    }
+    if wer_dumps > 0 {
+        r.push(format!(
+            "{wer_dumps} WER/CrashDumps dump file(s) present (wer/inventory.json)"
+        ));
+    }
+    r
+}
+
+fn check_service_crashes(i: &Inputs, f: &Facts) -> CheckResult {
+    const ID: &str = "crash.services";
+    if let Some(u) = events_unknown(ID, "service crashes", i) {
+        return u;
+    }
+    if f.service_crashes.is_empty() {
+        return CheckResult::new(
+            ID,
+            CheckStatus::Ok,
+            "No service crashes (Service Control Manager 7031/7034)",
+        );
+    }
+    let c = top_counts(f.service_crashes.iter().map(|s| s.what.clone()));
+    CheckResult::new(
+        ID,
+        if f.service_crashes.len() >= 5 {
+            CheckStatus::Warn
+        } else {
+            CheckStatus::Ok
+        },
+        format!(
+            "{} service crash(es) (SCM 7031/7034)",
+            f.service_crashes.len()
+        ),
+    )
+    .ev(fmt_counts(&c, 10))
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. Hardware signals
+// ---------------------------------------------------------------------------------------------
+
+fn check_whea(i: &Inputs, f: &Facts) -> CheckResult {
+    const ID: &str = "hw.whea";
+    if let Some(u) = events_unknown(ID, "WHEA", i) {
+        return u;
+    }
+    if f.whea.is_empty() {
+        return CheckResult::new(ID, CheckStatus::Ok, "No WHEA hardware errors in the window");
+    }
+    let fatal = f.whea_fatal();
+    let mut r = CheckResult::new(
+        ID,
+        if fatal > 0 {
+            CheckStatus::Bad
+        } else {
+            CheckStatus::Warn
+        },
+        format!(
+            "{} WHEA hardware error(s): {fatal} fatal, {} corrected",
+            f.whea.len(),
+            f.whea.len() - fatal
+        ),
+    );
+    let mut by_id: BTreeMap<u32, Vec<&Whea>> = BTreeMap::new();
+    for w in &f.whea {
+        by_id.entry(w.id).or_default().push(w);
+    }
+    for (id, list) in &by_id {
+        let times: Vec<Option<Timestamp>> = list.iter().map(|w| w.time).collect();
+        r.push(format!(
+            "WHEA-Logger {id} ({}) x{} ({})",
+            whea_id_meaning(*id),
+            list.len(),
+            span(&times)
+        ));
+        let groups = top_counts(list.iter().map(|w| {
+            let mut s = format!("source={}", w.source);
+            if let Some(t) = &w.etype {
+                s.push_str(&format!(" type={t}"));
+            }
+            if let Some(c) = &w.component {
+                s.push_str(&format!(" component={c}"));
+            }
+            s
+        }));
+        r.push(format!("  {}", fmt_counts(&groups, 4)));
+        let apics = top_counts(list.iter().filter_map(|w| w.apic.clone()));
+        if !apics.is_empty() {
+            let note = if apics.len() == 1 && list.len() >= 3 {
+                " -> all on ONE core: suspect that core/CPU (or its OC/undervolt)"
+            } else {
+                ""
+            };
+            r.push(format!("  APIC IDs: {}{note}", fmt_counts(&apics, 6)));
+        }
+        let pcie = top_counts(list.iter().filter_map(|w| w.pcie.clone()));
+        if !pcie.is_empty() {
+            r.push(format!(
+                "  PCIe devices: {} (match to a device in pnputil / Device Manager)",
+                fmt_counts(&pcie, 4)
+            ));
+        }
+    }
+    r
+}
+
+fn check_tdr(i: &Inputs, f: &Facts) -> CheckResult {
+    const ID: &str = "hw.gpu_tdr";
+    if let Some(u) = events_unknown(ID, "GPU TDR", i) {
+        return u;
+    }
+    let lkr: Vec<String> = i
+        .dumps
+        .as_ref()
+        .map(|d| {
+            d.iter()
+                .filter_map(|e| lkr_folder(&e.source))
+                .filter(|f| {
+                    let l = f.to_ascii_lowercase();
+                    l.contains("watchdog")
+                        || l.contains("nvlddmkm")
+                        || l.contains("amd")
+                        || l.contains("dxg")
+                        || l.contains("video")
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let gpus: Vec<String> = i
+        .cim_rows("Win32_VideoController")
+        .iter()
+        .map(|g| {
+            format!(
+                "{} (driver {} {})",
+                gs(g, "Name").unwrap_or_else(|| "?".into()),
+                gs(g, "DriverVersion").unwrap_or_else(|| "?".into()),
+                gt(g, "DriverDate").map_or(String::new(), fmt_day)
+            )
+        })
+        .collect();
+    if f.tdr.is_empty() && lkr.is_empty() {
+        let mut r = CheckResult::new(
+            ID,
+            CheckStatus::Ok,
+            "No GPU driver timeouts/resets (Display 4101, nvlddmkm, amdkmdag)",
+        );
+        if !gpus.is_empty() {
+            r.push(format!("GPU: {}", gpus.join("; ")));
+        }
+        return r;
+    }
+    let mut r = CheckResult::new(
+        ID,
+        if f.tdr.len() >= 5 {
+            CheckStatus::Bad
+        } else {
+            CheckStatus::Warn
+        },
+        format!(
+            "{} GPU timeout/reset event(s), {} GPU live kernel report(s)",
+            f.tdr.len(),
+            lkr.len()
+        ),
+    );
+    let by = top_counts(f.tdr.iter().map(|t| format!("{} {}", t.provider, t.id)));
+    if !by.is_empty() {
+        let times: Vec<Option<Timestamp>> = f.tdr.iter().map(|t| t.time).collect();
+        r.push(format!("{} ({})", fmt_counts(&by, 5), span(&times)));
+    }
+    if !lkr.is_empty() {
+        r.push(format!(
+            "LiveKernelReports: {}",
+            fmt_counts(&top_counts(lkr.into_iter()), 5)
+        ));
+    }
+    if !gpus.is_empty() {
+        r.push(format!("GPU: {}", gpus.join("; ")));
+    }
+    r
+}
+
+fn lkr_folder(source: &str) -> Option<String> {
+    let low = source.to_ascii_lowercase();
+    let p = low.find("livekernelreports")? + "livekernelreports".len();
+    let rest = source[p..].trim_start_matches(['\\', '/']);
+    let sep = rest.find(['\\', '/'])?;
+    Some(rest[..sep].to_string())
+}
+
+fn check_disk_events(i: &Inputs, f: &Facts) -> CheckResult {
+    const ID: &str = "hw.disk_events";
+    if let Some(u) = events_unknown(ID, "disk/NTFS errors", i) {
+        return u;
+    }
+    if f.disk_events.is_empty() && f.volmgr.is_empty() {
+        return CheckResult::new(
+            ID,
+            CheckStatus::Ok,
+            "No disk/NTFS/volmgr errors (disk 7/51/153, Ntfs 55/98/137, volmgr 45/46/161)",
+        );
+    }
+    let mut r = CheckResult::new(
+        ID,
+        CheckStatus::Warn,
+        format!(
+            "{} disk/NTFS error(s), {} volmgr dump-device event(s)",
+            f.disk_events.len(),
+            f.volmgr.len()
+        ),
+    );
+    let groups = top_counts(f.disk_events.iter().chain(&f.volmgr).map(|e| {
+        format!(
+            "{} {} ({}) on {}",
+            e.provider,
+            e.id,
+            disk_event_meaning(&e.provider, e.id),
+            e.what
+        )
+    }));
+    for (g, n) in groups.iter().take(12) {
+        r.push(format!("{g} x{n}"));
+    }
+    let times: Vec<Option<Timestamp>> = f
+        .disk_events
+        .iter()
+        .chain(&f.volmgr)
+        .map(|e| e.time)
+        .collect();
+    r.push(span(&times));
+    let strong = f.disk_events.iter().any(|e| {
+        let p = e.provider.to_ascii_lowercase();
+        (p == "disk" && e.id == 7) || (p.ends_with("ntfs") && e.id == 55)
+    }) || f.volmgr.iter().any(|e| e.id == 161)
+        || f.disk_events.len() >= 5;
+    if strong {
+        r.status = CheckStatus::Bad;
+    }
+    r
+}
+
+fn disk_event_meaning(provider: &str, id: u32) -> &'static str {
+    let p = provider.to_ascii_lowercase();
+    match (p.trim_start_matches("microsoft-windows-"), id) {
+        ("disk", 7) => "bad block",
+        ("disk", 51) => "error during paging I/O",
+        ("disk", 153) => "I/O retried (timeouts/resets)",
+        ("ntfs", 55) => "file system structure corrupt",
+        ("ntfs", 98) => "volume needs chkdsk",
+        ("ntfs", 137) => "NTFS transaction/resource error",
+        ("volmgr", 45) => "crash dump driver failed to load",
+        ("volmgr", 46) => "crash dump initialization failed",
+        ("volmgr", 161) => "crash dump file creation FAILED",
+        _ => "storage event",
+    }
+}
+
+fn check_memdiag(i: &Inputs, f: &Facts) -> CheckResult {
+    const ID: &str = "hw.memory_diagnostic";
+    if let Some(u) = events_unknown(ID, "Memory Diagnostic", i) {
+        return u;
+    }
+    if f.memdiag.is_empty() {
+        return CheckResult::unknown(
+            ID,
+            "Windows Memory Diagnostic: no results in the window (not run)",
+            "RAM has not been tested by Windows recently; memtest86 is more thorough anyway",
+        );
+    }
+    let errors = f.memdiag.iter().filter(|m| m.1 == Some(true)).count();
+    let clean = f.memdiag.iter().filter(|m| m.1 == Some(false)).count();
+    let mut r = CheckResult::new(
+        ID,
+        if errors > 0 {
+            CheckStatus::Bad
+        } else if clean > 0 {
+            CheckStatus::Ok
+        } else {
+            CheckStatus::Unknown
+        },
+        format!(
+            "Windows Memory Diagnostic: {} result(s), {errors} with errors, {clean} clean",
+            f.memdiag.len()
+        ),
+    );
+    for (e, res) in &f.memdiag {
+        r.push(format!(
+            "{} id {}: {} ({})",
+            fmt_opt_ts(e.time),
+            e.id,
+            match res {
+                Some(true) => "ERRORS DETECTED",
+                Some(false) => "no errors",
+                None => "result text unavailable (offline); check events/raw",
+            },
+            e.what
+        ));
+    }
+    r
+}
+
+fn check_thermal(i: &Inputs, f: &Facts) -> CheckResult {
+    const ID: &str = "hw.thermal";
+    let zones: Vec<(String, f64)> = i
+        .cim_rows("MSAcpi_ThermalZoneTemperature")
+        .iter()
+        .filter_map(|z| {
+            let k = gn(z, "CurrentTemperature")?;
+            Some((
+                gs(z, "InstanceName").unwrap_or_else(|| "?".into()),
+                k / 10.0 - 273.15,
+            ))
+        })
+        .collect();
+    if i.events.is_err() && zones.is_empty() {
+        return CheckResult::unknown(
+            ID,
+            "Thermal events/temperatures not available",
+            i.events.clone().err().unwrap_or_default(),
+        );
+    }
+    let severe: Vec<&Tev> = f
+        .thermal
+        .iter()
+        .filter(|t| {
+            let l = t.what.to_ascii_lowercase();
+            l.contains("shut") || l.contains("critical") || l.contains("throttl")
+        })
+        .collect();
+    let hot: Vec<&(String, f64)> = zones.iter().filter(|z| z.1 >= 90.0).collect();
+    let mut r = CheckResult::new(
+        ID,
+        if !severe.is_empty() || !hot.is_empty() {
+            CheckStatus::Warn
+        } else {
+            CheckStatus::Ok
+        },
+        format!(
+            "{} thermal event(s) ({} mention shutdown/critical/throttling)",
+            f.thermal.len(),
+            severe.len()
+        ),
+    );
+    if !f.thermal.is_empty() {
+        let g = top_counts(f.thermal.iter().map(|t| format!("{} {}", t.provider, t.id)));
+        r.push(format!(
+            "{} (Kernel-Power 125/137 at boot are usually informational)",
+            fmt_counts(&g, 5)
+        ));
+    }
+    for t in severe.iter().take(5) {
+        r.push(format!("{} {}", fmt_opt_ts(t.time), t.what));
+    }
+    if !zones.is_empty() {
+        let z: Vec<String> = zones
+            .iter()
+            .map(|(n, c)| format!("{} {c:.0}C", basename(n)))
+            .collect();
+        r.push(format!(
+            "ACPI thermal zones now: {} (ACPI zones are often inaccurate)",
+            z.join(", ")
+        ));
+    }
+    r
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4. Dump readiness
+// ---------------------------------------------------------------------------------------------
+
+fn dump_type_meaning(n: u64) -> &'static str {
+    match n {
+        0 => "none (dumps DISABLED)",
+        1 => "complete memory dump",
+        2 => "kernel memory dump",
+        3 => "small memory dump (minidump)",
+        7 => "automatic memory dump",
+        _ => "unusual value",
+    }
+}
+
+fn enable_dumps_instructions(offline: bool) -> Vec<String> {
+    let mut v = vec![
+        "HOW TO ENABLE SMALL MEMORY DUMPS (running Windows, admin cmd):".to_string(),
+        "  reg add \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\CrashControl\" /v CrashDumpEnabled /t REG_DWORD /d 3 /f".to_string(),
+        "  reg add \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\CrashControl\" /v MinidumpDir /t REG_EXPAND_SZ /d %SystemRoot%\\Minidump /f".to_string(),
+        "  (GUI: sysdm.cpl > Advanced > Startup and Recovery > Settings > Small memory dump; keep a \
+         system-managed pagefile on C:)"
+            .to_string(),
+    ];
+    if offline {
+        v.push("FROM WinRE (target Windows on E: here; check the letter with dir):".to_string());
+        v.push("  reg load HKLM\\OFF E:\\Windows\\System32\\config\\SYSTEM".to_string());
+        v.push("  reg query HKLM\\OFF\\Select /v Current   (ControlSet00N; usually 1)".to_string());
+        v.push("  reg add \"HKLM\\OFF\\ControlSet001\\Control\\CrashControl\" /v CrashDumpEnabled /t REG_DWORD /d 3 /f".to_string());
+        v.push("  reg unload HKLM\\OFF".to_string());
+    }
+    v
+}
+
+fn check_dump_config(i: &Inputs, _f: &Facts) -> CheckResult {
+    const ID: &str = "dump.config";
+    let cc = match &i.crash_control {
+        Ok(c) => c,
+        Err(e) => {
+            return CheckResult::unknown(
+                ID,
+                "Crash dump settings (CrashControl) not available",
+                e.clone(),
+            );
+        }
+    };
+    let v = Value::Object(cc.clone());
+    let Some(t) = gu(&v, "CrashDumpEnabled") else {
+        return CheckResult::unknown(
+            ID,
+            "CrashDumpEnabled not set in CrashControl",
+            format!(
+                "values present: {}",
+                cc.keys().cloned().collect::<Vec<_>>().join(", ")
+            ),
+        );
+    };
+    let mut r = CheckResult::new(
+        ID,
+        match t {
+            0 => CheckStatus::Bad,
+            1 | 2 | 3 | 7 => CheckStatus::Ok,
+            _ => CheckStatus::Warn,
+        },
+        format!("CrashDumpEnabled={t}: {}", dump_type_meaning(t)),
+    );
+    let auto = gu(&v, "AutoReboot");
+    r.push(format!(
+        "AutoReboot={} ({}); DumpFile={}; MinidumpDir={}; AlwaysKeepMemoryDump={}{}",
+        auto.map_or("?".into(), |a| a.to_string()),
+        match auto {
+            Some(0) => "stays on the blue screen: the user can read the stop code",
+            Some(_) => "reboots automatically after a BSOD",
+            None => "unknown",
+        },
+        gs(&v, "DumpFile").unwrap_or_else(|| "?".into()),
+        gs(&v, "MinidumpDir").unwrap_or_else(|| "?".into()),
+        gu(&v, "AlwaysKeepMemoryDump").map_or("-".into(), |a| a.to_string()),
+        gs(&v, "DedicatedDumpFile")
+            .map(|d| format!("; DedicatedDumpFile={d}"))
+            .unwrap_or_default()
+    ));
+    if t == 0 {
+        for l in enable_dumps_instructions(i.env.offline) {
+            r.push(l);
+        }
+    }
+    r
+}
+
+/// Pagefile entries from `PagingFiles` (REG_MULTI_SZ): (drive letter or '?', min MB, max MB).
+type PageFileEntry = (char, Option<u64>, Option<u64>);
+
+fn paging_files(mm: &Map<String, Value>) -> Option<Vec<PageFileEntry>> {
+    let v = mm
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("PagingFiles"))?
+        .1;
+    let items: Vec<String> = match v {
+        Value::Array(a) => a.iter().filter_map(val_str).collect(),
+        Value::String(s) => s
+            .split(['\n', '\0'])
+            .map(|x| x.trim().to_string())
+            .filter(|x| !x.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    };
+    Some(
+        items
+            .iter()
+            .filter_map(|s| {
+                let mut it = s.split_whitespace();
+                let path = it.next()?;
+                let letter = path.chars().next()?.to_ascii_uppercase();
+                let min = it.next().and_then(|x| x.parse().ok());
+                let max = it.next().and_then(|x| x.parse().ok());
+                Some((letter, min, max))
+            })
+            .collect(),
+    )
+}
+
+fn system_drive(i: &Inputs) -> char {
+    i.cim_rows("Win32_OperatingSystem")
+        .first()
+        .and_then(|o| gs(o, "SystemDrive"))
+        .and_then(|s| s.chars().next())
+        .map_or('C', |c| c.to_ascii_uppercase())
+}
+
+fn ram_bytes(i: &Inputs) -> Option<u64> {
+    i.cim_rows("Win32_ComputerSystem")
+        .first()
+        .and_then(|c| gu(c, "TotalPhysicalMemory"))
+        .or_else(|| {
+            let sum: u64 = i
+                .cim_rows("Win32_PhysicalMemory")
+                .iter()
+                .filter_map(|m| gu(m, "Capacity"))
+                .sum();
+            (sum > 0).then_some(sum)
+        })
+}
+
+fn check_pagefile(i: &Inputs, _f: &Facts) -> CheckResult {
+    const ID: &str = "dump.pagefile";
+    let sys = system_drive(i);
+    let usage = i.cim("Win32_PageFileUsage");
+    let entries = i.memory_management.as_ref().ok().and_then(paging_files);
+    let dump_type = i
+        .crash_control
+        .as_ref()
+        .ok()
+        .and_then(|c| gu(&Value::Object(c.clone()), "CrashDumpEnabled"));
+    let dedicated = i
+        .crash_control
+        .as_ref()
+        .ok()
+        .and_then(|c| gs(&Value::Object(c.clone()), "DedicatedDumpFile"));
+    let Some(entries) = entries else {
+        if let Ok(u) = usage {
+            let mut r = CheckResult::new(
+                ID,
+                CheckStatus::Ok,
+                format!("{} pagefile(s) in use", u.len()),
+            );
+            for p in u {
+                r.push(format!(
+                    "{} {} MB",
+                    gs(p, "Name").unwrap_or_default(),
+                    gu(p, "AllocatedBaseSize").unwrap_or(0)
+                ));
+            }
+            if u.is_empty() {
+                r.status = CheckStatus::Bad;
+                r.title = "No pagefile in use: crash dumps cannot be written".into();
+            }
+            return r;
+        }
+        return CheckResult::unknown(
+            ID,
+            "Pagefile configuration not available",
+            i.memory_management
+                .clone()
+                .err()
+                .unwrap_or_else(|| "PagingFiles value missing".into()),
+        );
+    };
+    let on_sys: Vec<&PageFileEntry> = entries
+        .iter()
+        .filter(|e| e.0 == '?' || e.0 == sys)
+        .collect();
+    let desc: Vec<String> = entries
+        .iter()
+        .map(|(l, a, b)| match (a, b) {
+            (Some(0), Some(0)) | (None, None) => format!("{l}: system-managed"),
+            _ => format!("{l}: {}-{} MB", a.unwrap_or(0), b.unwrap_or(0)),
+        })
+        .collect();
+    let mut r = CheckResult::new(
+        ID,
+        CheckStatus::Ok,
+        format!(
+            "Pagefile: {}",
+            if desc.is_empty() {
+                "NONE".into()
+            } else {
+                desc.join(", ")
+            }
+        ),
+    );
+    let dumps_on = dump_type.is_some_and(|t| t != 0);
+    if on_sys.is_empty() && dedicated.is_none() {
+        r.status = if dumps_on || dump_type.is_none() {
+            CheckStatus::Bad
+        } else {
+            CheckStatus::Warn
+        };
+        r.title = format!(
+            "No pagefile on the system drive {sys}: ({})",
+            if desc.is_empty() {
+                "none at all".into()
+            } else {
+                desc.join(", ")
+            }
+        );
+        r.push(format!("kernel crash dumps are written via the pagefile on the boot volume: without one on {sys}: no dump is saved"));
+        r.push("fix: sysdm.cpl > Advanced > Performance Settings > Advanced > Virtual memory > System managed size on C:");
+    } else if dump_type == Some(1)
+        && let Some(ram) = ram_bytes(i)
+        && let Some((_, _, Some(max))) = on_sys.first().map(|x| **x)
+        && max > 0
+        && max * 1024 * 1024 < ram
+    {
+        r.status = CheckStatus::Warn;
+        r.push(format!(
+            "complete dump configured but pagefile max {max} MB < RAM {} MB",
+            ram / 1024 / 1024
+        ));
+    }
+    if let Ok(u) = usage {
+        let s: Vec<String> = u
+            .iter()
+            .map(|p| {
+                format!(
+                    "{} {} MB",
+                    gs(p, "Name").unwrap_or_default(),
+                    gu(p, "AllocatedBaseSize").unwrap_or(0)
+                )
+            })
+            .collect();
+        if !s.is_empty() {
+            r.push(format!("in use: {}", s.join(", ")));
+        }
+    }
+    if let Some(d) = dedicated {
+        r.push(format!("DedicatedDumpFile: {d}"));
+    }
+    r
+}
+
+fn check_free_space(i: &Inputs, _f: &Facts) -> CheckResult {
+    const ID: &str = "dump.free_space";
+    let sys = system_drive(i);
+    let from_cim = i.cim_rows("Win32_Volume").iter().find_map(|v| {
+        let dl = gs(v, "DriveLetter")?;
+        if dl.chars().next()?.to_ascii_uppercase() != sys {
+            return None;
+        }
+        Some((gu(v, "FreeSpace")?, gu(v, "Capacity")?))
+    });
+    let (free, total, src) = match (from_cim, i.target_free) {
+        (Some((f, t)), _) => (f, t, format!("{sys}: (Win32_Volume)")),
+        (None, Some((f, t))) => (f, t, "target system volume (measured now)".to_string()),
+        _ => {
+            return CheckResult::unknown(
+                ID,
+                format!("Free space on {sys}: unknown"),
+                "no Win32_Volume data and the volume could not be measured",
+            );
+        }
+    };
+    let gb = free as f64 / 1e9;
+    let pct = if total > 0 {
+        free as f64 * 100.0 / total as f64
+    } else {
+        0.0
+    };
+    let mut r = CheckResult::new(
+        ID,
+        CheckStatus::Ok,
+        format!(
+            "Free space on {src}: {gb:.1} GB of {:.0} GB ({pct:.0}%)",
+            total as f64 / 1e9
+        ),
+    );
+    if gb < 2.0 {
+        r.status = CheckStatus::Bad;
+        r.push("under 2 GB: dumps, updates and the pagefile can fail; free space first");
+    } else if pct < 10.0 || gb < 5.0 {
+        r.status = CheckStatus::Warn;
+        r.push("low free space (<10% or <5 GB)");
+    }
+    let dump_type = i
+        .crash_control
+        .as_ref()
+        .ok()
+        .and_then(|c| gu(&Value::Object(c.clone()), "CrashDumpEnabled"));
+    let keep = i
+        .crash_control
+        .as_ref()
+        .ok()
+        .and_then(|c| gu(&Value::Object(c.clone()), "AlwaysKeepMemoryDump"));
+    if gb < 25.0 && matches!(dump_type, Some(1 | 2 | 7)) && keep != Some(1) {
+        r.push("under 25 GB free: Windows deletes MEMORY.DMP on client SKUs unless AlwaysKeepMemoryDump=1 (minidumps are kept)");
+    }
+    r
+}
+
+fn check_dump_write_failures(i: &Inputs, f: &Facts) -> CheckResult {
+    const ID: &str = "dump.write_failures";
+    if let Some(u) = events_unknown(ID, "dump write failures", i) {
+        return u;
+    }
+    if f.volmgr.is_empty() {
+        return CheckResult::new(
+            ID,
+            CheckStatus::Ok,
+            "No dump-write failures (volmgr 45/46/161)",
+        );
+    }
+    let n161 = f.volmgr.iter().filter(|e| e.id == 161).count();
+    let mut r = CheckResult::new(
+        ID,
+        if n161 > 0 {
+            CheckStatus::Bad
+        } else {
+            CheckStatus::Warn
+        },
+        format!(
+            "Crash dumps are failing to write: volmgr 161 x{n161}, 45/46 x{}",
+            f.volmgr.len() - n161
+        ),
+    );
+    for e in f.volmgr.iter().rev().take(6) {
+        r.push(format!(
+            "{} volmgr {} ({})",
+            fmt_opt_ts(e.time),
+            e.id,
+            disk_event_meaning("volmgr", e.id)
+        ));
+    }
+    r.push("161 = dump file creation failed: no/too-small pagefile on the boot volume, low disk space, or a storage problem during the crash");
+    r
+}
+
+#[derive(Debug, Default)]
+struct DumpSet {
+    mini: Vec<InvEntry>,
+    full: Vec<InvEntry>,
+    lkr: Vec<InvEntry>,
+}
+
+fn dump_set(d: &[InvEntry]) -> DumpSet {
+    let mut s = DumpSet::default();
+    for e in d {
+        let l = e.source.to_ascii_lowercase();
+        if l.contains("livekernelreports") {
+            s.lkr.push(e.clone());
+        } else if l.ends_with("memory.dmp") {
+            s.full.push(e.clone());
+        } else {
+            s.mini.push(e.clone());
+        }
+    }
+    s.mini.sort_by_key(InvEntry::mtime);
+    s
+}
+
+fn check_dumps_present(i: &Inputs, f: &Facts) -> CheckResult {
+    const ID: &str = "dump.present";
+    let d = match &i.dumps {
+        Ok(d) => dump_set(d),
+        Err(e) => return CheckResult::unknown(ID, "Dump inventory not available", e.clone()),
+    };
+    let in_window = d
+        .mini
+        .iter()
+        .filter(|m| m.mtime().is_some_and(|t| t >= i.env.cutoff))
+        .count();
+    let crashes = f.bsods.len();
+    let mut r = CheckResult::new(
+        ID,
+        CheckStatus::Ok,
+        format!(
+            "{} minidump(s) ({in_window} in window), {} MEMORY.DMP, {} LiveKernelReports; {crashes} BSOD(s) seen",
+            d.mini.len(),
+            d.full.len(),
+            d.lkr.len()
+        ),
+    );
+    if crashes > 0 && in_window == 0 && d.full.is_empty() {
+        r.status = CheckStatus::Bad;
+        r.push("BSODs happened but no dumps exist: dumps disabled, failing to write (see volmgr/pagefile), or cleaned up by Disk Cleanup/Storage Sense");
+    } else if crashes > in_window + d.full.len() && i.events.is_ok() {
+        r.status = CheckStatus::Warn;
+        r.push(format!(
+            "fewer dumps ({}) than BSODs ({crashes}): some dumps were not written or were deleted",
+            in_window + d.full.len()
+        ));
+    }
+    for m in d.mini.iter().rev().take(8) {
+        r.push(format!(
+            "{} {} bytes, {}{}",
+            m.file_name(),
+            m.bytes.map_or("?".into(), |b| b.to_string()),
+            m.mtime().map_or_else(|| or_q(&m.modified), fmt_ts),
+            if m.copied_to.is_some() {
+                ""
+            } else {
+                " (not copied)"
+            }
+        ));
+    }
+    for m in &d.full {
+        r.push(format!(
+            "MEMORY.DMP {} MB, {} ({}){}",
+            m.bytes.unwrap_or(0) / 1024 / 1024,
+            m.mtime().map_or_else(|| or_q(&m.modified), fmt_ts),
+            if m.copied_to.is_some() {
+                "copied"
+            } else {
+                "not copied: use --include-full-dump if needed"
+            },
+            if m.note.is_empty() {
+                String::new()
+            } else {
+                format!("; {}", m.note)
+            }
+        ));
+    }
+    if !d.lkr.is_empty() {
+        let folders = top_counts(d.lkr.iter().filter_map(|e| lkr_folder(&e.source)));
+        r.push(format!("LiveKernelReports: {}", fmt_counts(&folders, 6)));
+    }
+    r
+}
+
+// ---------------------------------------------------------------------------------------------
+// 5. Storage health
+// ---------------------------------------------------------------------------------------------
+
+fn health_status(v: Option<&Value>) -> (CheckStatus, String) {
+    let Some(v) = v else {
+        return (CheckStatus::Unknown, "?".into());
+    };
+    if let Some(n) = val_u64(v) {
+        return match n {
+            0 => (CheckStatus::Ok, "Healthy".into()),
+            1 => (CheckStatus::Warn, "Warning".into()),
+            2 => (CheckStatus::Bad, "Unhealthy".into()),
+            _ => (CheckStatus::Unknown, format!("Unknown({n})")),
+        };
+    }
+    let s = val_str(v).unwrap_or_default();
+    let l = s.to_ascii_lowercase();
+    let st = if l == "healthy" {
+        CheckStatus::Ok
+    } else if l == "warning" {
+        CheckStatus::Warn
+    } else if l == "unhealthy" {
+        CheckStatus::Bad
+    } else {
+        CheckStatus::Unknown
+    };
+    (st, s)
+}
+
+fn op_status_names(v: Option<&Value>) -> (CheckStatus, String) {
+    let Some(v) = v else {
+        return (CheckStatus::Unknown, "?".into());
+    };
+    let items: Vec<Value> = match v {
+        Value::Array(a) => a.clone(),
+        other => vec![other.clone()],
+    };
+    let mut worst = CheckStatus::Ok;
+    let mut names = Vec::new();
+    for it in &items {
+        let (s, name) = match val_u64(it) {
+            Some(n) => match n {
+                2 => (CheckStatus::Ok, "OK"),
+                3 => (CheckStatus::Warn, "Degraded"),
+                4 => (CheckStatus::Warn, "Stressed"),
+                5 => (CheckStatus::Bad, "Predictive Failure"),
+                6 => (CheckStatus::Bad, "Error"),
+                7 => (CheckStatus::Bad, "Non-Recoverable Error"),
+                10 => (CheckStatus::Warn, "Stopped"),
+                11 => (CheckStatus::Ok, "In Service"),
+                12 => (CheckStatus::Bad, "No Contact"),
+                13 => (CheckStatus::Bad, "Lost Communication"),
+                0xD00D => (CheckStatus::Warn, "In Maintenance"),
+                _ => (CheckStatus::Warn, "other"),
+            },
+            None => {
+                let s = val_str(it).unwrap_or_default();
+                let l = s.to_ascii_lowercase();
+                let st = if l == "ok" || l == "online" || l == "in service" {
+                    CheckStatus::Ok
+                } else if l.contains("fail") || l.contains("error") || l.contains("lost") {
+                    CheckStatus::Bad
+                } else {
+                    CheckStatus::Warn
+                };
+                names.push(s);
+                worst = worst.max(st);
+                continue;
+            }
+        };
+        worst = worst.max(s);
+        names.push(name.to_string());
+    }
+    (worst, names.join("+"))
+}
+
+fn media_type(v: &Value) -> String {
+    match gu(v, "MediaType") {
+        Some(3) => "HDD".into(),
+        Some(4) => "SSD".into(),
+        Some(5) => "SCM".into(),
+        Some(_) => "unspecified".into(),
+        None => gs(v, "MediaType").unwrap_or_else(|| "?".into()),
+    }
+}
+
+fn bus_type(v: &Value) -> String {
+    match gu(v, "BusType") {
+        Some(n) => match n {
+            3 => "ATA".into(),
+            7 => "USB".into(),
+            8 => "RAID".into(),
+            10 => "SAS".into(),
+            11 => "SATA".into(),
+            17 => "NVMe".into(),
+            x => format!("bus{x}"),
+        },
+        None => gs(v, "BusType").unwrap_or_else(|| "?".into()),
+    }
+}
+
+fn check_physical_disks(i: &Inputs, _f: &Facts) -> CheckResult {
+    const ID: &str = "storage.physical_disks";
+    let disks = i.cim("MSFT_PhysicalDisk");
+    let drives = i.cim("Win32_DiskDrive");
+    if disks.is_err() && drives.is_err() {
+        return CheckResult::unknown(
+            ID,
+            "Physical disk health not available",
+            disks.err().unwrap_or_default(),
+        );
+    }
+    let drives = drives.unwrap_or(&[]);
+    let mut r = CheckResult::new(ID, CheckStatus::Ok, "");
+    let mut n = 0;
+    for d in disks.unwrap_or(&[]) {
+        n += 1;
+        let (hs, hname) = health_status(field(d, "HealthStatus"));
+        let (os, oname) = op_status_names(field(d, "OperationalStatus"));
+        for s in [hs, os] {
+            if s != CheckStatus::Unknown {
+                r.raise(s);
+            }
+        }
+        r.push(format!(
+            "{} [{} {}, {:.0} GB] health={hname} status={oname}",
+            gs(d, "FriendlyName").unwrap_or_else(|| "?".into()),
+            media_type(d),
+            bus_type(d),
+            gu(d, "Size").unwrap_or(0) as f64 / 1e9
+        ));
+    }
+    for d in drives {
+        let st = gs(d, "Status").unwrap_or_default();
+        if !st.is_empty() && !st.eq_ignore_ascii_case("ok") {
+            r.raise(if st.to_ascii_lowercase().contains("pred") {
+                CheckStatus::Bad
+            } else {
+                CheckStatus::Warn
+            });
+            r.push(format!(
+                "{}: Win32_DiskDrive Status={st} (SMART predicts failure if 'Pred Fail')",
+                gs(d, "Model").unwrap_or_else(|| "?".into())
+            ));
+        }
+        if n == 0 {
+            r.push(format!(
+                "{} {:.0} GB status={}",
+                gs(d, "Model").unwrap_or_else(|| "?".into()),
+                gu(d, "Size").unwrap_or(0) as f64 / 1e9,
+                or_q(&st)
+            ));
+        }
+    }
+    r.title = match r.status {
+        CheckStatus::Ok => format!(
+            "{} physical disk(s), all report healthy",
+            n.max(drives.len())
+        ),
+        _ => "A physical disk reports a health problem".into(),
+    };
+    r
+}
+
+fn check_reliability(i: &Inputs, _f: &Facts) -> CheckResult {
+    const ID: &str = "storage.reliability";
+    let rows = match i.cim("MSFT_StorageReliabilityCounter") {
+        Ok(r) => r,
+        Err(e) => return CheckResult::unknown(ID, "Disk reliability counters not available", e),
+    };
+    if rows.is_empty() {
+        return CheckResult::unknown(
+            ID,
+            "Disk reliability counters: none reported",
+            "empty: not elevated, or the storage driver exposes no counters",
+        );
+    }
+    let names: BTreeMap<String, String> = i
+        .cim_rows("MSFT_PhysicalDisk")
+        .iter()
+        .filter_map(|d| Some((gs(d, "DeviceId")?, gs(d, "FriendlyName")?)))
+        .collect();
+    let mut r = CheckResult::new(
+        ID,
+        CheckStatus::Ok,
+        format!("{} disk(s) with reliability counters", rows.len()),
+    );
+    for c in rows {
+        let id = gs_any(c, &["PhysicalDiskDeviceId", "DeviceId"]).unwrap_or_else(|| "?".into());
+        let name = gs(c, "FriendlyName")
+            .or_else(|| names.get(&id).cloned())
+            .unwrap_or_else(|| format!("disk {id}"));
+        let temp = gu(c, "Temperature").filter(|t| *t > 0);
+        let tmax = gu(c, "TemperatureMax").filter(|t| *t > 0);
+        let wear = gu(c, "Wear");
+        let ru = gu(c, "ReadErrorsUncorrected").unwrap_or(0);
+        let wu = gu(c, "WriteErrorsUncorrected").unwrap_or(0);
+        let mut flags = Vec::new();
+        if ru > 0 || wu > 0 {
+            r.raise(CheckStatus::Bad);
+            flags.push("UNCORRECTED ERRORS");
+        }
+        if let Some(w) = wear {
+            if w >= 90 {
+                r.raise(CheckStatus::Bad);
+                flags.push("WORN OUT");
+            } else if w >= 70 {
+                r.raise(CheckStatus::Warn);
+                flags.push("high wear");
+            }
+        }
+        if temp.is_some_and(|t| t >= 70) {
+            r.raise(CheckStatus::Warn);
+            flags.push("HOT");
+        }
+        r.push(format!(
+            "{name}: temp={} (max {}) wear={}% readErrUncorr={ru} writeErrUncorr={wu} readErrTotal={} powerOnHours={}{}",
+            temp.map_or("?".into(), |t| format!("{t}C")),
+            tmax.map_or("?".into(), |t| format!("{t}C")),
+            wear.map_or("?".into(), |w| w.to_string()),
+            gu(c, "ReadErrorsTotal").map_or("?".into(), |x| x.to_string()),
+            gu(c, "PowerOnHours").map_or("?".into(), |x| x.to_string()),
+            if flags.is_empty() { String::new() } else { format!("  [{}]", flags.join(", ")) }
+        ));
+    }
+    if r.status > CheckStatus::Ok {
+        r.title = "Disk reliability counters show problems".into();
+    }
+    r
+}
+
+fn check_volumes(i: &Inputs, _f: &Facts) -> CheckResult {
+    const ID: &str = "storage.volumes";
+    let rows = match i.cim("Win32_Volume") {
+        Ok(r) => r,
+        Err(e) => {
+            if let Some((free, total)) = i.target_free {
+                return CheckResult::new(
+                    ID,
+                    if free * 10 < total {
+                        CheckStatus::Warn
+                    } else {
+                        CheckStatus::Ok
+                    },
+                    format!(
+                        "Target system volume: {:.1} GB free of {:.0} GB (no Win32_Volume data)",
+                        free as f64 / 1e9,
+                        total as f64 / 1e9
+                    ),
+                )
+                .ev(e);
+            }
+            return CheckResult::unknown(ID, "Volume free space not available", e);
+        }
+    };
+    let mut r = CheckResult::new(ID, CheckStatus::Ok, "");
+    let mut low = 0;
+    let mut n = 0;
+    for v in rows {
+        let Some(dl) = gs(v, "DriveLetter") else {
+            continue;
+        };
+        let (Some(free), Some(cap)) = (gu(v, "FreeSpace"), gu(v, "Capacity")) else {
+            continue;
+        };
+        if cap == 0 {
+            continue;
+        }
+        n += 1;
+        let pct = free as f64 * 100.0 / cap as f64;
+        let flag = if pct < 10.0 {
+            low += 1;
+            r.raise(CheckStatus::Warn);
+            "  [LOW]"
+        } else {
+            ""
+        };
+        r.push(format!(
+            "{dl} {} {:.1} GB free of {:.0} GB ({pct:.0}%){flag}",
+            gs(v, "FileSystem").unwrap_or_default(),
+            free as f64 / 1e9,
+            cap as f64 / 1e9
+        ));
+    }
+    r.title = if low > 0 {
+        format!("{low} of {n} volume(s) under 10% free")
+    } else {
+        format!("{n} volume(s), all with >= 10% free")
+    };
+    r
+}
+
+// ---------------------------------------------------------------------------------------------
+// 6. Memory config
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+struct RamInfo {
+    modules: usize,
+    mixed: Vec<String>,
+    xmp: Option<String>,
+}
+
+fn jedec_max(mem_type: Option<u64>) -> Option<(u64, &'static str)> {
+    match mem_type? {
+        24 => Some((2133, "DDR3")),
+        26 => Some((3200, "DDR4")),
+        34 => Some((5600, "DDR5")),
+        _ => None,
+    }
+}
+
+fn ram_info(rows: &[Value]) -> RamInfo {
+    let mut info = RamInfo {
+        modules: rows.len(),
+        ..Default::default()
+    };
+    let set = |k: &str| -> BTreeSet<String> {
+        rows.iter()
+            .filter_map(|m| gs(m, k).map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    for (k, label) in [
+        ("PartNumber", "part numbers"),
+        ("Speed", "rated speeds"),
+        ("Capacity", "sizes"),
+        ("Manufacturer", "vendors"),
+    ] {
+        let s = set(k);
+        if s.len() > 1 {
+            info.mixed.push(format!(
+                "{label}: {}",
+                s.into_iter().collect::<Vec<_>>().join(" / ")
+            ));
+        }
+    }
+    for m in rows {
+        let speed = gu(m, "Speed").unwrap_or(0);
+        let conf = gu(m, "ConfiguredClockSpeed").unwrap_or(0);
+        let ty = gu(m, "SMBIOSMemoryType");
+        if conf > 0 && speed > 0 && conf > speed {
+            info.xmp = Some(format!(
+                "configured {conf} MT/s > module rating {speed} MT/s (overclocked)"
+            ));
+        } else if let Some((max, name)) = jedec_max(ty)
+            && conf.max(speed) > max
+        {
+            info.xmp = Some(format!(
+                "{name} at {} MT/s is above the JEDEC maximum {max}: XMP/EXPO profile likely on",
+                conf.max(speed)
+            ));
+        }
+    }
+    info
+}
+
+fn check_memory(i: &Inputs, _f: &Facts) -> CheckResult {
+    const ID: &str = "memory.modules";
+    let rows = match i.cim("Win32_PhysicalMemory") {
+        Ok(r) => r,
+        Err(e) => return CheckResult::unknown(ID, "Memory module info not available", e),
+    };
+    if rows.is_empty() {
+        return CheckResult::unknown(
+            ID,
+            "No memory modules reported",
+            "Win32_PhysicalMemory is empty",
+        );
+    }
+    let info = ram_info(rows);
+    let total: u64 = rows.iter().filter_map(|m| gu(m, "Capacity")).sum();
+    let mut r = CheckResult::new(
+        ID,
+        CheckStatus::Ok,
+        format!("{} module(s), {} GB total", info.modules, total / (1 << 30)),
+    );
+    for m in rows {
+        r.push(format!(
+            "{}: {} GB {} {} rated {} configured {} type {}",
+            gs(m, "DeviceLocator")
+                .or_else(|| gs(m, "BankLabel"))
+                .unwrap_or_else(|| "?".into()),
+            gu(m, "Capacity").unwrap_or(0) / (1 << 30),
+            gs(m, "Manufacturer").unwrap_or_default(),
+            gs(m, "PartNumber").unwrap_or_default(),
+            gu(m, "Speed").map_or("?".into(), |s| s.to_string()),
+            gu(m, "ConfiguredClockSpeed").map_or("?".into(), |s| s.to_string()),
+            gu(m, "SMBIOSMemoryType").map_or("?".into(), |s| s.to_string())
+        ));
+    }
+    if !info.mixed.is_empty() {
+        r.raise(CheckStatus::Warn);
+        r.push(format!(
+            "MIXED modules ({}): mixed kits are a common source of instability",
+            info.mixed.join("; ")
+        ));
+    }
+    if let Some(x) = &info.xmp {
+        r.raise(CheckStatus::Warn);
+        r.push(format!(
+            "{x}; XMP/EXPO is a common cause of WHEA/0x1A/0x50 crashes: test with it disabled"
+        ));
+    }
+    if info.modules == 3 {
+        r.push("3 modules: not dual-channel balanced");
+    }
+    if r.status > CheckStatus::Ok {
+        r.title.push_str(&format!(
+            ": {}",
+            [
+                info.xmp.as_ref().map(|_| "running above JEDEC (XMP/EXPO)"),
+                (!info.mixed.is_empty()).then_some("mixed modules")
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(", ")
+        ));
+    }
+    r
+}
+
+// ---------------------------------------------------------------------------------------------
+// 7. Drivers
+// ---------------------------------------------------------------------------------------------
+
+fn cm_error_meaning(code: u64) -> &'static str {
+    match code {
+        1 => "not configured correctly",
+        3 => "driver corrupted or system low on resources",
+        10 => "device cannot start",
+        12 => "not enough free resources",
+        14 => "restart required",
+        18 => "reinstall the drivers",
+        19 => "registry configuration incomplete/damaged",
+        21 => "being removed",
+        22 => "device is disabled",
+        24 => "not present / not working / drivers missing",
+        28 => "drivers not installed",
+        29 => "disabled by firmware",
+        31 => "not working properly (driver failed to load)",
+        32 => "driver service disabled",
+        37 => "driver returned failure (DriverEntry)",
+        38 => "previous driver instance still in memory",
+        39 => "driver corrupted or missing",
+        40 => "driver service key missing",
+        41 => "driver loaded but device not found",
+        42 => "duplicate device",
+        43 => "device reported a problem and was stopped",
+        44 => "shut down by an app/service",
+        45 => "not connected",
+        47 => "prepared for safe removal",
+        48 => "driver blocked (known compatibility issue)",
+        49 => "registry size limit",
+        50 => "waiting on properties",
+        51 => "waiting on another device",
+        52 => "driver signature cannot be verified",
+        54 => "failed reset / ACPI failure",
+        _ => "problem",
+    }
+}
+
+fn check_problem_devices(i: &Inputs, _f: &Facts) -> CheckResult {
+    const ID: &str = "drivers.problem_devices";
+    let rows = match i.cim("Win32_PnPEntity") {
+        Ok(r) => r,
+        Err(e) => return CheckResult::unknown(ID, "Problem devices not available", e),
+    };
+    let probs: Vec<(u64, &Value)> = rows
+        .iter()
+        .filter_map(|d| {
+            gu(d, "ConfigManagerErrorCode")
+                .filter(|c| *c != 0)
+                .map(|c| (c, d))
+        })
+        .collect();
+    let real: Vec<&(u64, &Value)> = probs
+        .iter()
+        .filter(|(c, _)| !matches!(c, 22 | 45 | 47))
+        .collect();
+    let mut r = CheckResult::new(
+        ID,
+        if real.is_empty() {
+            CheckStatus::Ok
+        } else {
+            CheckStatus::Warn
+        },
+        format!(
+            "{} device(s) with a problem code ({} ignoring disabled/disconnected)",
+            probs.len(),
+            real.len()
+        ),
+    );
+    for (c, d) in probs.iter().take(20) {
+        r.push(format!(
+            "code {c} ({}): {} [{}] {}",
+            cm_error_meaning(*c),
+            gs(d, "Name").unwrap_or_else(|| "?".into()),
+            gs(d, "PNPClass").unwrap_or_default(),
+            gs(d, "DeviceID")
+                .or_else(|| gs(d, "PNPDeviceID"))
+                .unwrap_or_default()
+        ));
+    }
+    if probs.len() > 20 {
+        r.push(format!("(+{} more)", probs.len() - 20));
+    }
+    r
+}
+
+fn check_pnp_219(i: &Inputs, f: &Facts) -> CheckResult {
+    const ID: &str = "drivers.boot_load_failures";
+    if let Some(u) = events_unknown(ID, "driver load failures", i) {
+        return u;
+    }
+    if f.pnp_load_failures.is_empty() {
+        return CheckResult::new(
+            ID,
+            CheckStatus::Ok,
+            "No driver load failures at boot (Kernel-PnP 219)",
+        );
+    }
+    let c = top_counts(f.pnp_load_failures.iter().map(|e| e.what.clone()));
+    CheckResult::new(
+        ID,
+        CheckStatus::Warn,
+        format!(
+            "{} driver load failure(s) at boot (Kernel-PnP 219)",
+            f.pnp_load_failures.len()
+        ),
+    )
+    .ev(fmt_counts(&c, 10))
+    .ev("WUDFRd failures are common and usually harmless; a storage/chipset driver here matters")
+}
+
+fn is_kernel_driver(kind: &str) -> bool {
+    let k = kind.to_ascii_lowercase();
+    k.contains("kernel")
+        || k.contains("fs_driver")
+        || k.contains("file_system")
+        || k == "1"
+        || k == "2"
+}
+
+const RISKY_DRIVERS: &[(&str, &str)] = &[
+    ("vgk", "Riot Vanguard anti-cheat"),
+    ("easyanticheat", "EasyAntiCheat"),
+    ("bedaisy", "BattlEye anti-cheat"),
+    ("winring0", "WinRing0 hardware access (RGB/fan tools)"),
+    ("rtcore", "MSI Afterburner/RTCore"),
+    ("cpuz", "CPU-Z driver"),
+    ("gdrv", "Gigabyte tool driver"),
+    ("asio", "ASUS tool driver"),
+    ("aswsp", "Avast/AVG"),
+    ("mbam", "Malwarebytes"),
+    ("npcap", "Npcap"),
+];
+
+fn check_third_party_drivers(i: &Inputs, _f: &Facts) -> CheckResult {
+    const ID: &str = "drivers.third_party";
+    let svcs = match &i.services {
+        Ok(s) => s,
+        Err(e) => return CheckResult::unknown(ID, "Driver list not available", e.clone()),
+    };
+    let drivers: Vec<&Svc> = svcs.iter().filter(|s| is_kernel_driver(&s.kind)).collect();
+    let mut third: Vec<&Svc> = drivers
+        .iter()
+        .copied()
+        .filter(|s| !s.company.is_empty() && !s.company.to_ascii_lowercase().contains("microsoft"))
+        .filter(|s| !s.start.eq_ignore_ascii_case("disabled"))
+        .collect();
+    let unknown = drivers
+        .iter()
+        .filter(|s| s.company.is_empty() && !s.start.eq_ignore_ascii_case("disabled"))
+        .count();
+    third.sort_by_key(|s| std::cmp::Reverse(parse_time(&s.file_modified)));
+    let five_years = add_secs(i.env.now, -5 * 365 * 86_400);
+    let mut r = CheckResult::new(
+        ID,
+        CheckStatus::Ok,
+        format!(
+            "{} non-Microsoft kernel driver(s) enabled ({} kernel drivers total, {unknown} with unknown publisher)",
+            third.len(),
+            drivers.len()
+        ),
+    );
+    let mut flagged = 0;
+    for s in third.iter().take(30) {
+        let mt = parse_time(&s.file_modified);
+        let mut tags = Vec::new();
+        if mt.is_some_and(|t| t < five_years) {
+            tags.push("OLD >5y".to_string());
+            if matches!(s.start.to_ascii_lowercase().as_str(), "boot" | "system") {
+                flagged += 1;
+            }
+        }
+        if mt.is_some_and(|t| t >= i.env.cutoff) {
+            tags.push("NEW in window".to_string());
+            flagged += 1;
+        }
+        let low = format!("{} {}", s.name, s.image_path).to_ascii_lowercase();
+        if let Some((_, what)) = RISKY_DRIVERS.iter().find(|(k, _)| low.contains(k)) {
+            tags.push(format!("{what}: common BSOD source"));
+        }
+        r.push(format!(
+            "{} [{}{}] {} {} {} {}{}",
+            s.name,
+            s.start,
+            s.state
+                .as_deref()
+                .map(|x| format!(", {x}"))
+                .unwrap_or_default(),
+            s.company,
+            or_q(&s.file_version),
+            mt.map_or_else(|| or_q(&s.file_modified), fmt_day),
+            s.binary.as_deref().unwrap_or(&s.image_path),
+            if tags.is_empty() {
+                String::new()
+            } else {
+                format!("  [{}]", tags.join("; "))
+            }
+        ));
+    }
+    if third.len() > 30 {
+        r.push(format!(
+            "(+{} more, see system/services.json)",
+            third.len() - 30
+        ));
+    }
+    if flagged > 0 {
+        r.status = CheckStatus::Warn;
+    }
+    r
+}
+
+fn check_verifier(i: &Inputs, _f: &Facts) -> CheckResult {
+    const ID: &str = "drivers.verifier";
+    let mut active: Option<bool> = None;
+    let mut ev = Vec::new();
+    if let Ok(mm) = &i.memory_management {
+        let v = Value::Object(mm.clone());
+        let drivers = gs(&v, "VerifyDrivers");
+        let level = gu(&v, "VerifyDriverLevel");
+        if let Some(d) = &drivers {
+            active = Some(true);
+            ev.push(format!(
+                "registry VerifyDrivers={d} VerifyDriverLevel={}",
+                level.map_or("?".into(), |l| format!("0x{l:X}"))
+            ));
+        } else {
+            active = Some(false);
+        }
+    }
+    if let Ok(t) = &i.verifier {
+        let low = t.to_ascii_lowercase();
+        if low.contains("no drivers are currently verified") {
+            active = Some(active.unwrap_or(false));
+        } else if let Some(p) = low.find("verified drivers:") {
+            let names: Vec<&str> = t[p + "verified drivers:".len()..]
+                .lines()
+                .map(str::trim)
+                .filter(|l| {
+                    !l.is_empty() && !l.starts_with("----") && !l.starts_with("[crashlogs]")
+                })
+                .take(10)
+                .collect();
+            if names
+                .first()
+                .is_some_and(|n| n.eq_ignore_ascii_case("none"))
+                || names.is_empty()
+            {
+                active = Some(active.unwrap_or(false));
+            } else {
+                active = Some(true);
+                ev.push(format!("verifier /querysettings: {}", names.join(", ")));
+            }
+        }
+    }
+    match active {
+        None => CheckResult::unknown(
+            ID,
+            "Driver Verifier state unknown",
+            i.verifier
+                .clone()
+                .err()
+                .unwrap_or_else(|| "no verifier output".into()),
+        ),
+        Some(false) => CheckResult::new(ID, CheckStatus::Ok, "Driver Verifier is off"),
+        Some(true) => {
+            let mut r = CheckResult::new(
+                ID,
+                CheckStatus::Bad,
+                "Driver Verifier is ACTIVE: it causes deliberate BSODs (0xC4/0xC9/0xD5)",
+            );
+            r.evidence = ev;
+            r.push("turn off after testing: verifier /reset (offline: delete VerifyDrivers/VerifyDriverLevel under Memory Management)");
+            r
+        }
+    }
+}
+
+/// Reference time for "what changed before it broke": first crash, else the SrtTrail last
+/// successful boot.
+fn reference_time(i: &Inputs, f: &Facts) -> Option<(Timestamp, &'static str)> {
+    if let Some(t) = f.first_crash {
+        return Some((t, "first crash in window"));
+    }
+    i.srt
+        .as_ref()
+        .ok()
+        .and_then(|s| s.last_successful_boot.as_deref())
+        .and_then(parse_time)
+        .map(|t| (t, "last successful boot (SrtTrail)"))
+}
+
+fn all_changes(i: &Inputs, f: &Facts) -> Vec<Change> {
+    let mut v: Vec<Change> = f.updates.clone();
+    if let Ok(h) = &i.hotfixes {
+        for x in h {
+            let t = [
+                "InstalledOn",
+                "InstallTime",
+                "Install Time",
+                "InstallDate",
+                "installed_on",
+                "install_time",
+            ]
+            .iter()
+            .find_map(|k| gt(x, k));
+            let name = gs_any(
+                x,
+                &[
+                    "HotFixID",
+                    "PackageIdentity",
+                    "Package Identity",
+                    "PackageName",
+                    "Name",
+                    "id",
+                ],
+            );
+            if let (Some(t), Some(n)) = (t, name) {
+                v.push(Change {
+                    time: t,
+                    day_only: true,
+                    local: false,
+                    kind: "hotfix",
+                    what: n,
+                });
+            }
+        }
+    }
+    if let Ok(p) = &i.programs {
+        for x in p {
+            if let Some(t) = parse_time(&x.install_date) {
+                v.push(Change {
+                    time: t,
+                    day_only: true,
+                    local: false,
+                    kind: "program",
+                    what: format!("{} {} ({})", x.name, x.version, x.publisher),
+                });
+            }
+        }
+    }
+    if let Ok(s) = &i.services {
+        for x in s.iter().filter(|s| is_kernel_driver(&s.kind)) {
+            if let Some(t) = parse_time(&x.file_modified) {
+                v.push(Change {
+                    time: t,
+                    day_only: false,
+                    local: false,
+                    kind: "driver file",
+                    what: format!("{} {} {}", x.name, or_q(&x.company), x.file_version),
+                });
+            }
+        }
+    }
+    if let Ok(d) = &i.device_installs {
+        v.extend(d.iter().cloned());
+    }
+    v.sort_by_key(|c| c.time);
+    v
+}
+
+/// Changes within 48h before `rf` (day-only within the 2 calendar days before; local times ±14h).
+fn changes_before(changes: &[Change], rf: Timestamp) -> Vec<&Change> {
+    let r = rf.as_second();
+    changes
+        .iter()
+        .filter(|c| {
+            let t = c.time.as_second();
+            if c.day_only {
+                let d = t.div_euclid(86_400);
+                let rd = r.div_euclid(86_400);
+                d >= rd - 2 && d <= rd
+            } else if c.local {
+                t >= r - 48 * 3600 - 14 * 3600 && t <= r + 14 * 3600
+            } else {
+                t >= r - 48 * 3600 && t <= r
+            }
+        })
+        .collect()
+}
+
+fn fmt_change(c: &Change) -> String {
+    format!(
+        "{} {}: {}",
+        if c.day_only {
+            fmt_day(c.time)
+        } else if c.local {
+            format!("{} (local)", fmt_ts(c.time).trim_end_matches('Z'))
+        } else {
+            fmt_ts(c.time)
+        },
+        c.kind,
+        truncate(&c.what, 120)
+    )
+}
+
+fn check_recent_installs(i: &Inputs, f: &Facts) -> CheckResult {
+    const ID: &str = "drivers.recent_installs";
+    let Some((rf, what)) = reference_time(i, f) else {
+        return CheckResult::unknown(
+            ID,
+            "Recent installs: no crash or failed boot time to anchor on",
+            "no crash events in the window and no SrtTrail last-boot time",
+        );
+    };
+    let changes = all_changes(i, f);
+    if changes.is_empty() {
+        return CheckResult::unknown(
+            ID,
+            "Recent installs: no install/update data",
+            "no update events, hotfixes, programs, driver dates or setupapi log",
+        );
+    }
+    let hits = changes_before(&changes, rf);
+    let mut r = CheckResult::new(
+        ID,
+        if hits.is_empty() {
+            CheckStatus::Ok
+        } else {
+            CheckStatus::Warn
+        },
+        format!(
+            "{} install(s)/update(s) within 48h before the {what} ({})",
+            hits.len(),
+            fmt_ts(rf)
+        ),
+    );
+    for c in hits.iter().take(20) {
+        r.push(fmt_change(c));
+    }
+    if hits.is_empty() {
+        let before: Vec<&Change> = changes.iter().filter(|c| c.time <= rf).collect();
+        for c in before.iter().rev().take(5) {
+            r.push(format!("earlier: {}", fmt_change(c)));
+        }
+    }
+    r
+}
+
+// ---------------------------------------------------------------------------------------------
+// 8. System
+// ---------------------------------------------------------------------------------------------
+
+fn check_os(i: &Inputs, _f: &Facts) -> CheckResult {
+    const ID: &str = "system.os";
+    let reg = i.os_reg.as_ref().ok().map(|m| Value::Object(m.clone()));
+    let os = i.cim_rows("Win32_OperatingSystem").first();
+    if reg.is_none() && os.is_none() {
+        return CheckResult::unknown(
+            ID,
+            "OS version not available",
+            i.os_reg.clone().err().unwrap_or_default(),
+        );
+    }
+    let build = reg
+        .as_ref()
+        .and_then(|r| gs_any(r, &["CurrentBuild", "CurrentBuildNumber"]))
+        .or_else(|| os.and_then(|o| gs(o, "BuildNumber")));
+    let ubr = reg.as_ref().and_then(|r| gu(r, "UBR"));
+    let mut product = reg
+        .as_ref()
+        .and_then(|r| gs(r, "ProductName"))
+        .or_else(|| os.and_then(|o| gs(o, "Caption")))
+        .unwrap_or_else(|| "Windows ?".into());
+    if build
+        .as_deref()
+        .and_then(|b| b.parse::<u64>().ok())
+        .is_some_and(|b| b >= 22000)
+        && product.contains("Windows 10")
+    {
+        product = product.replace("Windows 10", "Windows 11");
+    }
+    let mut r = CheckResult::new(
+        ID,
+        CheckStatus::Ok,
+        format!(
+            "{product} {} build {}{}",
+            reg.as_ref()
+                .and_then(|r| gs(r, "DisplayVersion"))
+                .unwrap_or_default(),
+            build.unwrap_or_else(|| "?".into()),
+            ubr.map(|u| format!(".{u}")).unwrap_or_default()
+        ),
+    );
+    if let Some(t) = reg
+        .as_ref()
+        .and_then(|r| gu(r, "InstallDate"))
+        .and_then(|s| Timestamp::from_second(s as i64).ok())
+    {
+        r.push(format!("installed {}", fmt_day(t)));
+    }
+    let cs = i.cim_rows("Win32_ComputerSystem").first();
+    let cpu = i.cim_rows("Win32_Processor").first();
+    let mut hw = Vec::new();
+    if let Some(c) = cs {
+        hw.push(format!(
+            "{} {}",
+            gs(c, "Manufacturer").unwrap_or_default(),
+            gs(c, "Model").unwrap_or_default()
+        ));
+    }
+    if let Some(c) = cpu {
+        hw.push(gs(c, "Name").unwrap_or_default());
+    }
+    if let Some(b) = ram_bytes(i) {
+        hw.push(format!("{} GB RAM", (b + (1 << 29)) / (1 << 30)));
+    }
+    if let Some(b) = i.cim_rows("Win32_BaseBoard").first() {
+        hw.push(format!(
+            "board {} {}",
+            gs(b, "Manufacturer").unwrap_or_default(),
+            gs(b, "Product").unwrap_or_default()
+        ));
+    }
+    if !hw.is_empty() {
+        r.push(hw.join("; "));
+    }
+    r
+}
+
+fn check_bios(i: &Inputs, _f: &Facts) -> CheckResult {
+    const ID: &str = "system.bios";
+    let cim = i.cim_rows("Win32_BIOS").first();
+    let reg = i.bios_reg.as_ref().ok().map(|m| Value::Object(m.clone()));
+    let version = cim
+        .and_then(|b| gs(b, "SMBIOSBIOSVersion"))
+        .or_else(|| reg.as_ref().and_then(|r| gs(r, "BIOSVersion")));
+    let date = cim
+        .and_then(|b| gt(b, "ReleaseDate"))
+        .or_else(|| reg.as_ref().and_then(|r| gt(r, "BIOSReleaseDate")));
+    let vendor = cim
+        .and_then(|b| gs(b, "Manufacturer"))
+        .or_else(|| reg.as_ref().and_then(|r| gs(r, "BIOSVendor")));
+    if version.is_none() && date.is_none() {
+        return CheckResult::unknown(
+            ID,
+            "BIOS version/date not available",
+            i.bios_reg
+                .clone()
+                .err()
+                .unwrap_or_else(|| "no BIOS values".into()),
+        );
+    }
+    let mut r = CheckResult::new(
+        ID,
+        CheckStatus::Ok,
+        format!(
+            "BIOS {} {} dated {}",
+            vendor.unwrap_or_default(),
+            version.unwrap_or_else(|| "?".into()),
+            date.map_or("?".into(), fmt_day)
+        ),
+    );
+    if let Some(d) = date {
+        let years = (i.env.now.as_second() - d.as_second()) as f64 / (365.25 * 86_400.0);
+        if years > 3.0 {
+            r.status = CheckStatus::Warn;
+            r.push(format!("BIOS is {years:.1} years old: check the vendor for updates (microcode/memory stability fixes)"));
+        }
+    }
+    if let Some(reg) = &reg {
+        let sys = [
+            gs(reg, "SystemManufacturer"),
+            gs(reg, "SystemProductName"),
+            gs(reg, "BaseBoardProduct"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+        if !sys.is_empty() {
+            r.push(sys.join(" / "));
+        }
+    }
+    r
+}
+
+fn check_uptime(i: &Inputs, f: &Facts) -> CheckResult {
+    const ID: &str = "system.uptime";
+    let last_boot = i
+        .cim_rows("Win32_OperatingSystem")
+        .first()
+        .and_then(|o| gt(o, "LastBootUpTime"));
+    if last_boot.is_none() && i.events.is_err() {
+        return CheckResult::unknown(
+            ID,
+            "Uptime / boot history not available",
+            i.events.clone().err().unwrap_or_default(),
+        );
+    }
+    let mut r = CheckResult::new(ID, CheckStatus::Ok, "");
+    let mut parts = Vec::new();
+    if let Some(b) = last_boot {
+        let h = (i.env.now.as_second() - b.as_second()) as f64 / 3600.0;
+        parts.push(format!("last boot {} (uptime {h:.1} h)", fmt_ts(b)));
+    } else if i.env.offline {
+        parts.push("offline: no uptime".into());
+    }
+    if i.events.is_ok() {
+        parts.push(format!(
+            "{} boot(s) in window (Kernel-General 12), {} clean restart/shutdown request(s) (User32 1074), {} unexpected (Kernel-Power 41)",
+            f.boots,
+            f.clean_restarts,
+            f.kp41.len()
+        ));
+    }
+    r.title = parts.join("; ");
+    r
+}
+
+fn truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|x| x != 0.0),
+        Value::String(s) => {
+            let l = s.trim().to_ascii_lowercase();
+            !(l.is_empty() || l == "false" || l == "0" || l == "no")
+        }
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
+fn check_pending_reboot(i: &Inputs, _f: &Facts) -> CheckResult {
+    const ID: &str = "system.pending_reboot";
+    let m = match &i.pending_reboot {
+        Ok(m) => m,
+        Err(e) => return CheckResult::unknown(ID, "Pending reboot state not available", e.clone()),
+    };
+    let flagged: Vec<(&String, &Value)> = m
+        .iter()
+        .filter(|(k, v)| {
+            let k = k.to_ascii_lowercase();
+            !(k.contains("error") || k.contains("note")) && truthy(v)
+        })
+        .collect();
+    if flagged.is_empty() {
+        return CheckResult::new(ID, CheckStatus::Ok, "No pending reboot");
+    }
+    let mut r = CheckResult::new(
+        ID,
+        CheckStatus::Warn,
+        format!(
+            "Reboot pending: {}",
+            flagged
+                .iter()
+                .map(|(k, _)| k.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    );
+    for (k, v) in flagged.iter().take(6) {
+        let s = match v {
+            Value::Array(a) => format!(
+                "{} item(s): {}",
+                a.len(),
+                truncate(
+                    &a.iter()
+                        .filter_map(val_str)
+                        .take(4)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    200
+                )
+            ),
+            other => truncate(&val_str(other).unwrap_or_default(), 200),
+        };
+        r.push(format!("{k}: {s}"));
+    }
+    r.push("an update/driver install that never finished can loop boot or crash; Startup Repair often trips on it");
+    r
+}
+
+fn check_defender(i: &Inputs, _f: &Facts) -> CheckResult {
+    const ID: &str = "system.defender";
+    let rows = match i.cim("MSFT_MpComputerStatus") {
+        Ok(r) => r,
+        Err(e) => return CheckResult::unknown(ID, "Defender status not available", e),
+    };
+    let Some(d) = rows.first() else {
+        return CheckResult::unknown(
+            ID,
+            "Defender status: no data",
+            "MSFT_MpComputerStatus is empty (Defender removed or replaced?)",
+        );
+    };
+    let av = gb(d, "AntivirusEnabled");
+    let rtp = gb(d, "RealTimeProtectionEnabled");
+    let sig = gt(d, "AntivirusSignatureLastUpdated");
+    let mut r = CheckResult::new(
+        ID,
+        CheckStatus::Ok,
+        format!(
+            "Defender: AV {}, real-time {}, signatures {}",
+            on_off(av),
+            on_off(rtp),
+            sig.map_or("?".into(), fmt_day)
+        ),
+    );
+    if av == Some(false) || rtp == Some(false) {
+        r.status = CheckStatus::Warn;
+        r.push("Defender AV/real-time is off: either a third-party AV is installed (AV filter drivers are a common BSOD source) or protection is disabled");
+    }
+    if let Some(s) = sig
+        && i.env.now.as_second() - s.as_second() > 14 * 86_400
+    {
+        r.raise(CheckStatus::Warn);
+        r.push("signatures older than 14 days");
+    }
+    if let Some(t) = gb(d, "IsTamperProtected") {
+        r.push(format!("tamper protection {}", on_off(Some(t))));
+    }
+    r
+}
+
+fn check_low_memory(i: &Inputs, f: &Facts) -> CheckResult {
+    const ID: &str = "system.low_memory";
+    if let Some(u) = events_unknown(ID, "low memory", i) {
+        return u;
+    }
+    if f.low_memory.is_empty() {
+        return CheckResult::new(
+            ID,
+            CheckStatus::Ok,
+            "No low-virtual-memory events (Resource-Exhaustion 2004)",
+        );
+    }
+    let mut r = CheckResult::new(
+        ID,
+        CheckStatus::Warn,
+        format!(
+            "{} low-virtual-memory event(s) (Resource-Exhaustion 2004)",
+            f.low_memory.len()
+        ),
+    );
+    for e in f.low_memory.iter().rev().take(5) {
+        r.push(format!("{} {}", fmt_opt_ts(e.time), e.what));
+    }
+    r.push("memory leak or too-small pagefile; can cause app crashes and hangs");
+    r
+}
+
+fn on_off(b: Option<bool>) -> &'static str {
+    match b {
+        Some(true) => "on",
+        Some(false) => "OFF",
+        None => "?",
+    }
+}
+
+// =============================================================================================
+// Top suspects
+// =============================================================================================
+
+struct Rule {
+    score: u32,
+    title: String,
+    evidence: Vec<String>,
+    next: &'static str,
+}
+
+impl Rule {
+    fn new(title: impl Into<String>, next: &'static str) -> Rule {
+        Rule {
+            score: 0,
+            title: title.into(),
+            evidence: Vec::new(),
+            next,
+        }
+    }
+    fn add(&mut self, n: usize, per: u32, cap: u32, label: impl Into<String>) {
+        if n > 0 {
+            self.score += (n as u32).saturating_mul(per).min(cap);
+            self.evidence.push(format!("{} x{n}", label.into()));
+        }
+    }
+    /// Like [`Rule::add`] for a label that already carries per-code counts (`0x124 x5 + ...`).
+    fn add_codes(&mut self, n: usize, per: u32, cap: u32, codes: String) {
+        if n > 0 {
+            self.score += (n as u32).saturating_mul(per).min(cap);
+            self.evidence.push(codes);
+        }
+    }
+    fn flag(&mut self, cond: bool, pts: u32, label: impl Into<String>) {
+        if cond {
+            self.score += pts;
+            self.evidence.push(label.into());
+        }
+    }
+}
+
+pub fn suspects(i: &Inputs, f: &Facts) -> (Vec<Suspect>, Vec<String>) {
+    let codes = f.code_counts();
+    let cat_count = |c: Cat, primary_only: bool| -> usize {
+        codes
+            .iter()
+            .filter(|(code, _)| {
+                stop_code(**code).is_some_and(|s| {
+                    if primary_only {
+                        s.cats.first() == Some(&c)
+                    } else {
+                        s.cats.contains(&c)
+                    }
+                })
+            })
+            .map(|(_, n)| *n)
+            .sum()
+    };
+    let code_list = |c: Cat| -> String {
+        codes
+            .iter()
+            .filter(|(code, _)| stop_code(**code).is_some_and(|s| s.cats.first() == Some(&c)))
+            .map(|(code, n)| format!("{} x{n}", code_str(*code)))
+            .collect::<Vec<_>>()
+            .join(" + ")
+    };
+    let mut rules: Vec<Rule> = Vec::new();
+
+    let whea_by = |ids: &[u32]| f.whea.iter().filter(|w| ids.contains(&w.id)).count();
+    let ram = ram_info(i.cim_rows("Win32_PhysicalMemory"));
+
+    // Hardware: CPU / RAM / PSU / overclock.
+    let mut hw = Rule::new(
+        "CPU/RAM/PSU hardware fault or unstable overclock (WHEA)",
+        "load BIOS defaults (disable XMP/EXPO, PBO, undervolt/OC), update BIOS, test with memtest86 and OCCT/Prime95, check CPU temps and PSU",
+    );
+    let fatal = f.whea_fatal();
+    if fatal > 0 {
+        let ids = top_counts(f.whea.iter().filter(|w| w.fatal).map(|w| w.id.to_string()));
+        hw.add(
+            fatal,
+            4,
+            24,
+            format!(
+                "WHEA fatal ({})",
+                ids.iter()
+                    .map(|x| x.0.clone())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            ),
+        );
+    }
+    hw.add(whea_by(&[19]), 1, 8, "WHEA 19 corrected CPU");
+    hw.add(whea_by(&[17]), 1, 4, "WHEA 17 corrected PCIe");
+    let hwc = cat_count(Cat::Hw, true);
+    if hwc > 0 {
+        hw.add_codes(hwc, 4, 20, code_list(Cat::Hw));
+    }
+    if hw.score > 0 {
+        hw.flag(ram.xmp.is_some(), 2, "RAM above JEDEC (XMP/EXPO)");
+    }
+    rules.push(hw);
+
+    // RAM.
+    let mut rm = Rule::new(
+        "RAM instability (faulty module or XMP/EXPO)",
+        "memtest86 (4 passes), then disable XMP/EXPO; test one module at a time; do not mix kits",
+    );
+    let ramc = cat_count(Cat::Ram, true);
+    if ramc > 0 {
+        rm.add_codes(ramc, 3, 18, code_list(Cat::Ram));
+    }
+    let ram2 = cat_count(Cat::Ram, false).saturating_sub(ramc);
+    rm.add(ram2, 1, 4, "stop codes that can also be RAM");
+    rm.add(
+        f.memdiag.iter().filter(|m| m.1 == Some(true)).count(),
+        8,
+        16,
+        "Windows Memory Diagnostic errors",
+    );
+    rm.add(whea_by(&[47, 46]), 2, 10, "WHEA memory errors");
+    if rm.score > 0 || ramc + ram2 > 0 {
+        rm.flag(ram.xmp.is_some(), 3, "XMP/EXPO active");
+        rm.flag(!ram.mixed.is_empty(), 2, "mixed modules");
+    }
+    let sys_dll_apps = {
+        let mut apps: BTreeSet<String> = BTreeSet::new();
+        for c in &f.app_crashes {
+            let m = c.module.to_ascii_lowercase();
+            if ["ntdll.dll", "kernelbase.dll", "ucrtbase.dll"].contains(&m.as_str()) {
+                apps.insert(c.app.to_ascii_lowercase());
+            }
+        }
+        apps.len()
+    };
+    if sys_dll_apps >= 3 {
+        rm.flag(
+            true,
+            2,
+            format!("system DLL crashes in {sys_dll_apps} apps"),
+        );
+    }
+    rules.push(rm);
+
+    // Storage.
+    let mut st = Rule::new(
+        "System disk / storage path (disk, cable, controller, NTFS corruption)",
+        "check SMART (CrystalDiskInfo), chkdsk C: /f /r from WinRE, reseat/replace the SATA cable or NVMe, update SSD firmware and storage driver, back up data now",
+    );
+    let sc_ = cat_count(Cat::Storage, true);
+    if sc_ > 0 {
+        st.add_codes(sc_, 3, 15, code_list(Cat::Storage));
+    }
+    let count_disk = |prov: &str, ids: &[u32]| {
+        f.disk_events
+            .iter()
+            .filter(|e| {
+                e.provider
+                    .to_ascii_lowercase()
+                    .trim_start_matches("microsoft-windows-")
+                    == prov
+                    && ids.contains(&e.id)
+            })
+            .count()
+    };
+    st.add(count_disk("disk", &[7]), 3, 12, "disk 7 bad block");
+    st.add(
+        count_disk("disk", &[51, 153]),
+        1,
+        6,
+        "disk 51/153 I/O errors",
+    );
+    st.add(count_disk("ntfs", &[55, 98, 137]), 2, 8, "NTFS corruption");
+    let unhealthy: Vec<String> = i
+        .cim_rows("MSFT_PhysicalDisk")
+        .iter()
+        .filter(|d| {
+            health_status(field(d, "HealthStatus")).0 >= CheckStatus::Warn
+                || op_status_names(field(d, "OperationalStatus")).0 == CheckStatus::Bad
+        })
+        .map(|d| gs(d, "FriendlyName").unwrap_or_else(|| "disk".into()))
+        .collect();
+    st.add(
+        unhealthy.len(),
+        8,
+        16,
+        format!("disk health problem ({})", unhealthy.join(", ")),
+    );
+    let uncorr = i
+        .cim_rows("MSFT_StorageReliabilityCounter")
+        .iter()
+        .filter(|c| {
+            gu(c, "ReadErrorsUncorrected").unwrap_or(0)
+                + gu(c, "WriteErrorsUncorrected").unwrap_or(0)
+                > 0
+        })
+        .count();
+    st.add(uncorr, 8, 16, "disk with uncorrected read/write errors");
+    let mut srt_files: Vec<String> = Vec::new();
+    let mut srt_kinds: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut srt_disk_codes = 0;
+    if let Ok(s) = &i.srt {
+        for sess in &s.sessions {
+            for rc in &sess.root_causes {
+                let k = classify_root_cause(rc);
+                let key = match &k {
+                    RootCause::CorruptFile(f) => {
+                        if !srt_files.contains(f) {
+                            srt_files.push(f.clone());
+                        }
+                        "file"
+                    }
+                    RootCause::Patch => "patch",
+                    RootCause::Bcd => "bcd",
+                    RootCause::Registry => "registry",
+                    RootCause::Disk => "disk",
+                    _ => "other",
+                };
+                *srt_kinds.entry(key).or_insert(0) += 1;
+            }
+            srt_disk_codes += sess
+                .tests
+                .iter()
+                .chain(&sess.repair_actions)
+                .filter(|t| t.error_code.as_deref().is_some_and(is_disk_error_code))
+                .count();
+        }
+    }
+    st.flag(
+        srt_kinds.contains_key("disk"),
+        8,
+        "SrtTrail: disk/volume metadata root cause",
+    );
+    st.add(srt_disk_codes, 2, 6, "SrtTrail disk I/O error codes");
+    if st.score > 0 {
+        st.add(
+            f.volmgr.iter().filter(|e| e.id == 161).count(),
+            1,
+            3,
+            "volmgr 161 dump write failed",
+        );
+    }
+    rules.push(st);
+
+    // Corrupt boot-critical file named by Startup Repair.
+    for file in &srt_files {
+        let mut r = Rule::new(
+            format!("Corrupt/missing boot-critical file {file} (Startup Repair root cause)"),
+            "from WinRE cmd: if third-party, rename the file to .bak (or System Restore); if a Windows file, sfc /scannow /offbootdir=C:\\ /offwindir=C:\\Windows; then chkdsk C: /f and check disk health (corruption often starts at the disk)",
+        );
+        r.flag(true, 12, format!("SrtTrail root cause names {file}"));
+        let lf = file.to_ascii_lowercase();
+        let changed = all_changes(i, f).iter().any(|c| {
+            c.what
+                .to_ascii_lowercase()
+                .contains(lf.trim_end_matches(".sys"))
+        });
+        r.flag(changed, 2, "same driver appears in recent installs");
+        rules.push(r);
+    }
+
+    // Boot config / registry.
+    let mut bc = Rule::new(
+        "Broken boot configuration or registry (Startup Repair)",
+        "from WinRE: bootrec /scanos, bootrec /rebuildbcd, bcdboot C:\\Windows; for registry: System Restore",
+    );
+    bc.add(
+        srt_kinds.get("bcd").copied().unwrap_or(0),
+        8,
+        8,
+        "SrtTrail: BCD/boot manager root cause",
+    );
+    bc.add(
+        srt_kinds.get("registry").copied().unwrap_or(0),
+        8,
+        8,
+        "SrtTrail: registry root cause",
+    );
+    bc.add_codes(cat_count(Cat::Boot, true), 3, 9, code_list(Cat::Boot));
+    if let Ok(b) = &i.bootstat {
+        let zero = b
+            .iter()
+            .filter(|e| {
+                let n = e.note.to_ascii_lowercase();
+                e.bytes == Some(0)
+                    && !n.starts_with("not found")
+                    && !n.starts_with("metadata unavailable")
+                    && !e.source.to_ascii_lowercase().contains("regback")
+            })
+            .count();
+        bc.add(zero, 6, 12, "zero-byte hive/boot file");
+    }
+    rules.push(bc);
+
+    // Recent update / install.
+    let mut up = Rule::new(
+        "A recent update or driver install",
+        "WinRE > Troubleshoot > Advanced options > Uninstall Updates (latest quality update first) or System Restore to before the first crash; roll back the named driver",
+    );
+    up.add(
+        srt_kinds.get("patch").copied().unwrap_or(0),
+        10,
+        10,
+        "SrtTrail: 'a patch is preventing the system from starting'",
+    );
+    if let Some((rf, _)) = reference_time(i, f) {
+        let changes = all_changes(i, f);
+        let hits = changes_before(&changes, rf);
+        let drv = hits
+            .iter()
+            .filter(|c| c.kind == "driver file" || c.kind == "device install")
+            .count();
+        let upd = hits.len() - drv;
+        up.add(drv, 2, 6, "driver installs <=48h before first failure");
+        up.add(upd, 1, 4, "updates/programs <=48h before first failure");
+    }
+    rules.push(up);
+
+    // GPU.
+    let mut gpu = Rule::new(
+        "GPU driver or GPU (display timeouts / TDR)",
+        "clean-install the GPU driver (DDU in safe mode), remove GPU overclock, check GPU temps and PCIe power cables, try another driver version",
+    );
+    gpu.add_codes(cat_count(Cat::Gpu, true), 4, 16, code_list(Cat::Gpu));
+    gpu.add(f.tdr.len(), 2, 10, "GPU TDR events");
+    rules.push(gpu);
+
+    // Driver bug.
+    let mut drv = Rule::new(
+        "A faulty third-party driver (software)",
+        "open the minidumps in WinDbg (!analyze -v) to get the driver name; update/remove recently added drivers, AV, anti-cheat, RGB/monitoring tools",
+    );
+    let dc = cat_count(Cat::Driver, true);
+    if dc > 0 {
+        drv.add_codes(dc, 2, 14, code_list(Cat::Driver));
+    }
+    drv.add(
+        f.pnp_load_failures.len().min(3),
+        1,
+        2,
+        "Kernel-PnP 219 driver load failures",
+    );
+    rules.push(drv);
+
+    // Verifier.
+    let mut ver = Rule::new(
+        "Driver Verifier is on (deliberate BSODs)",
+        "verifier /reset, then reboot",
+    );
+    let verifier_on = i
+        .memory_management
+        .as_ref()
+        .ok()
+        .and_then(|m| gs(&Value::Object(m.clone()), "VerifyDrivers"))
+        .is_some();
+    ver.flag(verifier_on, 6, "VerifyDrivers set in registry");
+    ver.add_codes(
+        cat_count(Cat::Verifier, true),
+        3,
+        9,
+        code_list(Cat::Verifier),
+    );
+    rules.push(ver);
+
+    // Power loss / hangs.
+    let mut pw = Rule::new(
+        "Sudden power loss or hard freeze (PSU, power, thermals, hardware hang)",
+        "check PSU and power cables/outlet/UPS, watch temperatures under load (HWiNFO), load BIOS defaults; a forced power-off means the system froze",
+    );
+    let hard = f
+        .kp41
+        .iter()
+        .filter(|k| k.bugcheck == Some(0) && !k.power_button)
+        .count();
+    let forced = f
+        .kp41
+        .iter()
+        .filter(|k| k.power_button && k.bugcheck.is_none_or(|c| c == 0))
+        .count();
+    pw.add(hard, 2, 12, "Kernel-Power 41 code 0 (no BSOD)");
+    pw.add(forced, 2, 8, "forced power-off (power button)");
+    let severe_thermal = f
+        .thermal
+        .iter()
+        .filter(|t| {
+            let l = t.what.to_ascii_lowercase();
+            l.contains("shut") || l.contains("critical")
+        })
+        .count();
+    pw.add(severe_thermal, 3, 9, "thermal shutdown/critical events");
+    rules.push(pw);
+
+    // Rank.
+    rules.retain(|r| r.score > 0);
+    rules.sort_by_key(|r| std::cmp::Reverse(r.score));
+    let top: Vec<Suspect> = rules
+        .into_iter()
+        .take(5)
+        .enumerate()
+        .map(|(n, r)| Suspect {
+            rank: n + 1,
+            score: r.score,
+            strength: if r.score >= 10 {
+                "strong"
+            } else if r.score >= 5 {
+                "moderate"
+            } else {
+                "weak"
+            },
+            title: r.title,
+            evidence: r.evidence.join(" + "),
+            next_steps: r.next.to_string(),
+        })
+        .collect();
+
+    let mut notes = Vec::new();
+    if top.first().is_none_or(|s| s.score < 5) {
+        notes.push("Evidence is thin: no rule scored above 'weak'. Treat the list as hints, not conclusions.".to_string());
+    }
+    let dumps_off = i
+        .crash_control
+        .as_ref()
+        .ok()
+        .and_then(|c| gu(&Value::Object(c.clone()), "CrashDumpEnabled"))
+        == Some(0);
+    if dumps_off {
+        notes.push("Crash dumps are DISABLED: BSOD details (faulting driver) cannot be recovered; enable small dumps (see DUMP READINESS).".to_string());
+    }
+    if f.volmgr.iter().any(|e| e.id == 161) {
+        notes.push(
+            "volmgr 161: dumps failed to write during crashes, so dump evidence is incomplete."
+                .to_string(),
+        );
+    }
+    if let Err(e) = &i.events {
+        notes.push(format!(
+            "No event data ({e}): crash history and hardware signals are blind."
+        ));
+    }
+    if i.env.offline {
+        notes.push("Offline collection: no CIM data (disk health, RAM config, problem devices); rerun live once it boots for those.".to_string());
+    }
+    (top, notes)
+}
+
+// =============================================================================================
+// Rendering
+// =============================================================================================
+
+pub fn render_text(s: &Summary) -> String {
+    let mut o = String::new();
+    let rule = "=".repeat(WIDTH);
+    let thin = "-".repeat(WIDTH);
+    let h = &s.header;
+    o.push_str(&format!(
+        "CRASHLOGS SUMMARY - crashlogs {}\n{rule}\n",
+        s.version
+    ));
+    match &s.target_host {
+        Some(t) if !t.eq_ignore_ascii_case(&h.host) => line(
+            &mut o,
+            &format!("Host:       {t} (target install; tool ran on {})", h.host),
+        ),
+        _ => line(&mut o, &format!("Host:       {}", h.host)),
+    }
+    line(
+        &mut o,
+        &format!("Mode:       {} - {}", h.mode, h.mode_reason),
+    );
+    if let Some(e) = &h.detection_error {
+        line(&mut o, &format!("!!! DETECTION ERROR: {e}"));
+    }
+    if !h.other_candidates.is_empty() {
+        line(
+            &mut o,
+            &format!(
+                "Other Windows installs found (not used): {}",
+                h.other_candidates.join(", ")
+            ),
+        );
+    }
+    line(
+        &mut o,
+        &format!(
+            "Window:     last {} days, {} .. {} (all times UTC unless marked local)",
+            h.days, s.window_start, s.generated
+        ),
+    );
+    line(
+        &mut o,
+        &format!(
+            "Run:        elevated={} winpe={}",
+            yes_no(h.elevated),
+            yes_no(h.winpe)
+        ),
+    );
+    let count = |st: &str| h.collectors.iter().filter(|c| c.status == st).count();
+    line(
+        &mut o,
+        &format!(
+            "Collectors: {} ok, {} warn, {} FAILED, {} TIMED OUT, {} skipped",
+            count("ok"),
+            count("warn"),
+            count("fail"),
+            count("timeout"),
+            count("skip")
+        ),
+    );
+    for c in h
+        .collectors
+        .iter()
+        .filter(|c| c.status == "fail" || c.status == "timeout")
+    {
+        wrap(
+            &mut o,
+            &format!(
+                "[{}] {}: {}",
+                c.status,
+                c.name,
+                c.error.as_deref().unwrap_or("")
+            ),
+            "  ",
+            "      ",
+        );
+    }
+    let skipped: Vec<String> = h
+        .collectors
+        .iter()
+        .filter(|c| c.status == "skip")
+        .map(|c| format!("{} ({})", c.name, c.error.as_deref().unwrap_or("")))
+        .collect();
+    if !skipped.is_empty() {
+        wrap(
+            &mut o,
+            &format!("skipped: {}", skipped.join(", ")),
+            "  ",
+            "      ",
+        );
+    }
+    for g in &s.data_gaps {
+        wrap(&mut o, &format!("data gap: {g}"), "  ", "      ");
+    }
+    wrap(
+        &mut o,
+        &format!(
+            "At a glance: {} BAD, {} WARN, {} unknown, {} OK; top suspect: {}",
+            s.counts.bad,
+            s.counts.warn,
+            s.counts.unknown,
+            s.counts.ok,
+            s.top_suspects
+                .first()
+                .map_or("none (see TOP SUSPECTS)".to_string(), |t| format!(
+                    "[{}] {}",
+                    t.strength, t.title
+                ))
+        ),
+        "",
+        "    ",
+    );
+    line(
+        &mut o,
+        "Legend: [OK] fine  [WARN] worth a look  [BAD] likely problem  [??] unknown / data missing",
+    );
+
+    for (n, sec) in s.sections.iter().enumerate() {
+        o.push_str(&format!("\n{thin}\n{}. {}\n{thin}\n", n + 1, sec.title));
+        for c in &sec.checks {
+            wrap(
+                &mut o,
+                &c.title,
+                &format!("{:<7}", c.status.marker()),
+                "       ",
+            );
+            for e in &c.evidence {
+                // Lines starting with spaces are sub-items of the previous line (no dash).
+                let depth = (e.len() - e.trim_start().len()).div_ceil(2).min(3);
+                if depth == 0 {
+                    wrap(&mut o, e, "       - ", "           ");
+                } else {
+                    let pre = format!("         {}", "  ".repeat(depth - 1));
+                    wrap(&mut o, e.trim_start(), &pre, &format!("{pre}    "));
+                }
+            }
+        }
+    }
+    o.push_str(&format!(
+        "\n{thin}\n{}. TOP SUSPECTS (rules-based; verify against the evidence above)\n{thin}\n",
+        s.sections.len() + 1
+    ));
+    if s.top_suspects.is_empty() {
+        line(
+            &mut o,
+            "No suspect scored: nothing in the collected data points at a cause.",
+        );
+    }
+    for t in &s.top_suspects {
+        wrap(
+            &mut o,
+            &format!(
+                "{}. [{}] {} (score {})",
+                t.rank, t.strength, t.title, t.score
+            ),
+            "",
+            "     ",
+        );
+        wrap(
+            &mut o,
+            &format!("evidence: {}", t.evidence),
+            "     ",
+            "               ",
+        );
+        wrap(
+            &mut o,
+            &format!("next: {}", t.next_steps),
+            "     ",
+            "           ",
+        );
+    }
+    for n in &s.suspect_notes {
+        wrap(&mut o, &format!("note: {n}"), "", "      ");
+    }
+    o
+}
+
+fn yes_no(b: bool) -> &'static str {
+    if b { "yes" } else { "no" }
+}
+
+fn line(o: &mut String, s: &str) {
+    wrap(o, s, "", "    ");
+}
+
+/// Word-wrap `text` at [`WIDTH`] with `first`/`cont` prefixes; output is ASCII-only. Lines that
+/// already fit keep their inner spacing (tables).
+fn wrap(out: &mut String, text: &str, first: &str, cont: &str) {
+    let text = ascii(text);
+    let text = text.trim_end();
+    if first.len() + text.len() <= WIDTH {
+        out.push_str(first);
+        out.push_str(text);
+        out.push('\n');
+        return;
+    }
+    let mut cur = String::from(first);
+    let mut empty = true;
+    for w in text.split(' ').filter(|w| !w.is_empty()) {
+        if !empty && cur.len() + 1 + w.len() > WIDTH {
+            out.push_str(cur.trim_end());
+            out.push('\n');
+            cur = String::from(cont);
+            empty = true;
+        }
+        if !empty {
+            cur.push(' ');
+        }
+        cur.push_str(w);
+        empty = false;
+    }
+    out.push_str(cur.trim_end());
+    out.push('\n');
+}
+
+/// Plain ASCII: common symbols transliterated, control chars → space, the rest → `?`.
+fn ascii(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\r' | '\n' | '\t' => o.push(' '),
+            c if c.is_ascii_control() => {}
+            c if c.is_ascii() => o.push(c),
+            '\u{00AE}' => o.push_str("(R)"),
+            '\u{2122}' => o.push_str("(TM)"),
+            '\u{00A9}' => o.push_str("(C)"),
+            '\u{00B0}' => o.push_str("deg"),
+            '\u{00D7}' => o.push('x'),
+            '\u{2192}' => o.push_str("->"),
+            '\u{2013}' | '\u{2014}' => o.push('-'),
+            '\u{2018}' | '\u{2019}' => o.push('\''),
+            '\u{201C}' | '\u{201D}' => o.push('"'),
+            '\u{00A0}' | '\u{200E}' | '\u{200F}' | '\u{FEFF}' => o.push(' '),
+            _ => o.push('?'),
+        }
+    }
+    o
+}
+
+// =============================================================================================
+// Small helpers: values, numbers, time, text
+// =============================================================================================
+
+fn field<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+    let obj = v.as_object()?;
+    let found = obj.get(key).or_else(|| {
+        obj.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v)
+    })?;
+    (!found.is_null()).then_some(found)
+}
+
+fn val_str(v: &Value) -> Option<String> {
+    let s = match v {
+        Value::Null => return None,
+        Value::String(s) => s.trim().to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Array(a) => a.iter().filter_map(val_str).collect::<Vec<_>>().join(", "),
+        Value::Object(_) => {
+            return field(v, "value")
+                .and_then(val_str)
+                .or_else(|| field(v, "DateTime").and_then(val_str));
+        }
+    };
+    (!s.is_empty()).then_some(s)
+}
+
+fn val_f64(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => {
+            let t = s.trim();
+            match strip_hex(t) {
+                Some(h) => u64::from_str_radix(h, 16).ok().map(|x| x as f64),
+                None => t.parse::<f64>().ok(),
+            }
+        }
+        Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+        Value::Array(a) => a.first().and_then(val_f64),
+        Value::Object(_) => field(v, "value").and_then(val_f64),
+        Value::Null => None,
+    }
+}
+
+fn val_u64(v: &Value) -> Option<u64> {
+    match v {
+        Value::Number(n) => n.as_u64().or_else(|| {
+            n.as_f64()
+                .filter(|f| *f >= 0.0 && f.is_finite())
+                .map(|f| f as u64)
         }),
-    )?;
-    Ok(())
+        Value::String(s) => {
+            let t = s.trim();
+            hex_or_dec(t).or_else(|| {
+                t.parse::<f64>()
+                    .ok()
+                    .filter(|f| *f >= 0.0 && f.is_finite())
+                    .map(|f| f as u64)
+            })
+        }
+        _ => val_f64(v)
+            .filter(|f| *f >= 0.0 && f.is_finite())
+            .map(|f| f as u64),
+    }
+}
+
+fn val_bool(v: &Value) -> Option<bool> {
+    match v {
+        Value::Bool(b) => Some(*b),
+        Value::Number(n) => n.as_f64().map(|x| x != 0.0),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" | "enabled" => Some(true),
+            "false" | "0" | "no" | "off" | "disabled" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn val_time(v: &Value) -> Option<Timestamp> {
+    match v {
+        Value::String(s) => parse_time(s),
+        Value::Object(_) => field(v, "value")
+            .and_then(val_time)
+            .or_else(|| field(v, "DateTime").and_then(val_time)),
+        _ => None,
+    }
+}
+
+fn gs(v: &Value, key: &str) -> Option<String> {
+    field(v, key).and_then(val_str)
+}
+fn gs_any(v: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|k| gs(v, k))
+}
+fn gn(v: &Value, key: &str) -> Option<f64> {
+    field(v, key).and_then(val_f64)
+}
+fn gu(v: &Value, key: &str) -> Option<u64> {
+    field(v, key).and_then(val_u64)
+}
+fn gb(v: &Value, key: &str) -> Option<bool> {
+    field(v, key).and_then(val_bool)
+}
+fn gt(v: &Value, key: &str) -> Option<Timestamp> {
+    field(v, key).and_then(val_time)
+}
+
+fn de_string<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(val_str(&Value::deserialize(d)?).unwrap_or_default())
+}
+fn de_opt_string<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(val_str(&Value::deserialize(d)?))
+}
+fn de_opt_u64<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    Ok(val_u64(&Value::deserialize(d)?))
+}
+fn de_strings<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::Array(a) => a.iter().filter_map(val_str).collect(),
+        other => val_str(&other).into_iter().collect(),
+    })
+}
+fn de_vec<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<Vec<T>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::Array(a) => a
+            .into_iter()
+            .filter_map(|v| serde_json::from_value(v).ok())
+            .collect(),
+        Value::Null => Vec::new(),
+        other => serde_json::from_value(other).ok().into_iter().collect(),
+    })
+}
+
+fn strip_hex(t: &str) -> Option<&str> {
+    t.strip_prefix("0x").or_else(|| t.strip_prefix("0X"))
+}
+
+/// `0x..` → hex, else decimal.
+fn hex_or_dec(s: &str) -> Option<u64> {
+    let t = s.trim();
+    match strip_hex(t) {
+        Some(h) => u64::from_str_radix(h.trim(), 16).ok(),
+        None => t.parse().ok(),
+    }
+}
+
+/// Like [`hex_or_dec`] but takes the first token (`0x2 (something)`).
+fn hex_or_dec_lenient(s: &str) -> Option<u64> {
+    hex_or_dec(s.split_whitespace().next()?.trim_end_matches(['.', ',']))
+}
+
+fn basename(p: &str) -> &str {
+    p.rsplit(['\\', '/']).next().unwrap_or(p)
+}
+
+/// `E:\Windows\System32\config\SYSTEM` -> `System32\config\SYSTEM` (drive letters differ in WinRE).
+fn short_windows_path(p: &str) -> &str {
+    let low = p.to_ascii_lowercase();
+    match low.find("\\windows\\") {
+        Some(i) => &p[i + "\\windows\\".len()..],
+        None => p,
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut t: String = s.chars().take(max.saturating_sub(3)).collect();
+    t.push_str("...");
+    t
+}
+
+fn or_q(s: &str) -> String {
+    if s.trim().is_empty() {
+        "?".into()
+    } else {
+        s.to_string()
+    }
+}
+
+/// Text after `label` (case-insensitive) up to `,` / end of line; leading `:`/spaces trimmed.
+fn after(hay: &str, label: &str) -> Option<String> {
+    let lh = hay.to_ascii_lowercase();
+    let pos = lh.find(&label.to_ascii_lowercase())? + label.len();
+    let rest = hay.get(pos..)?.trim_start_matches([':', ' ', '\t', '=']);
+    let end = rest.find([',', '\r', '\n']).unwrap_or(rest.len());
+    let s = rest[..end].trim();
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+/// Count occurrences, sorted by count desc then name.
+fn top_counts(items: impl Iterator<Item = String>) -> Vec<(String, usize)> {
+    let mut m: BTreeMap<String, usize> = BTreeMap::new();
+    for it in items {
+        *m.entry(it).or_insert(0) += 1;
+    }
+    let mut v: Vec<(String, usize)> = m.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    v
+}
+
+fn fmt_counts(v: &[(String, usize)], max: usize) -> String {
+    let mut s = v
+        .iter()
+        .take(max)
+        .map(|(k, n)| format!("{k} x{n}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if v.len() > max {
+        s.push_str(&format!(" (+{} more)", v.len() - max));
+    }
+    s
+}
+
+fn span(times: &[Option<Timestamp>]) -> String {
+    let ts: Vec<Timestamp> = times.iter().flatten().copied().collect();
+    match (ts.iter().min(), ts.iter().max()) {
+        (Some(a), Some(b)) if a == b => fmt_ts(*a),
+        (Some(a), Some(b)) => format!("{} .. {}", fmt_ts(*a), fmt_ts(*b)),
+        _ => "time unknown".into(),
+    }
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn ts_from_civil(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> Option<Timestamp> {
+    if !(1970..=2200).contains(&y)
+        || !(1..=12).contains(&mo)
+        || !(1..=31).contains(&d)
+        || h > 23
+        || mi > 59
+        || s > 60
+    {
+        return None;
+    }
+    Timestamp::from_second(days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + s.min(59)).ok()
+}
+
+fn add_secs(t: Timestamp, s: i64) -> Timestamp {
+    Timestamp::from_second(t.as_second().saturating_add(s)).unwrap_or(t)
+}
+
+fn fmt_day_num(day: i64) -> String {
+    let (y, m, d) = civil_from_days(day);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn fmt_day(t: Timestamp) -> String {
+    fmt_day_num(t.as_second().div_euclid(86_400))
+}
+
+fn fmt_ts(t: Timestamp) -> String {
+    let secs = t.as_second();
+    let rem = secs.rem_euclid(86_400);
+    format!("{} {:02}:{:02}Z", fmt_day(t), rem / 3600, (rem % 3600) / 60)
+}
+
+fn fmt_opt_ts(t: Option<Timestamp>) -> String {
+    t.map_or_else(|| "????-??-?? ??:??".into(), fmt_ts)
+}
+
+/// Parse the time formats collectors and Windows produce: RFC3339, `/Date(ms)/`, WMI DMTF
+/// (`20231201081530.000000+060`), `YYYYMMDD`, `YYYY-MM-DD[ HH:MM:SS]`, `YYYY/MM/DD HH:MM:SS.mmm`,
+/// `M/D/YYYY h:mm:ss AM (GMT)`. Times without offset are taken as UTC.
+pub fn parse_time(s: &str) -> Option<Timestamp> {
+    let t = s.trim().trim_matches('"').trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(rest) = t
+        .strip_prefix("\\/Date(")
+        .or_else(|| t.strip_prefix("/Date("))
+    {
+        let end = rest
+            .char_indices()
+            .find(|&(i, c)| !(c.is_ascii_digit() || (i == 0 && c == '-')))
+            .map_or(rest.len(), |(i, _)| i);
+        let ms: i64 = rest[..end].parse().ok()?;
+        return Timestamp::from_millisecond(ms).ok();
+    }
+    if let Ok(ts) = t.parse::<Timestamp>() {
+        return Some(ts);
+    }
+    let groups: Vec<&str> = t
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|g| !g.is_empty())
+        .collect();
+    let g0 = *groups.first()?;
+    if g0.len() == 14 && t.len() >= 14 {
+        let n = |a: usize, b: usize| g0[a..b].parse::<i64>().ok();
+        let ts = ts_from_civil(
+            n(0, 4)?,
+            n(4, 6)?,
+            n(6, 8)?,
+            n(8, 10)?,
+            n(10, 12)?,
+            n(12, 14)?,
+        )?;
+        let off = match (
+            t.get(21..22),
+            t.get(22..25).and_then(|x| x.parse::<i64>().ok()),
+        ) {
+            (Some("+"), Some(m)) => m,
+            (Some("-"), Some(m)) => -m,
+            _ => 0,
+        };
+        return Some(add_secs(ts, -off * 60));
+    }
+    if g0.len() == 8 && groups.len() == 1 {
+        let n = |a: usize, b: usize| g0[a..b].parse::<i64>().ok();
+        return ts_from_civil(n(0, 4)?, n(4, 6)?, n(6, 8)?, 0, 0, 0);
+    }
+    if groups.len() < 3 {
+        return None;
+    }
+    let nums: Vec<i64> = groups
+        .iter()
+        .take(6)
+        .map(|g| g.parse::<i64>().unwrap_or(0))
+        .collect();
+    let (y, mo, d) = if groups[0].len() == 4 {
+        (nums[0], nums[1], nums[2])
+    } else if groups[2].len() == 4 {
+        if nums[0] > 12 {
+            (nums[2], nums[1], nums[0])
+        } else {
+            (nums[2], nums[0], nums[1])
+        }
+    } else {
+        return None;
+    };
+    let words: Vec<String> = t
+        .split_whitespace()
+        .map(|w| w.to_ascii_lowercase())
+        .collect();
+    let pm = words.iter().any(|w| w == "pm");
+    let am = words.iter().any(|w| w == "am");
+    let mut h = nums.get(3).copied().unwrap_or(0);
+    if pm && h < 12 {
+        h += 12;
+    } else if am && h == 12 {
+        h = 0;
+    }
+    ts_from_civil(
+        y,
+        mo,
+        d,
+        h,
+        nums.get(4).copied().unwrap_or(0),
+        nums.get(5).copied().unwrap_or(0),
+    )
+}
+
+// =============================================================================================
+// Tests
+// =============================================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    const NOW: &str = "2026-12-13T12:00:00Z";
+
+    fn env(offline: bool) -> Env {
+        let now: Timestamp = NOW.parse().unwrap();
+        Env {
+            tool_version: "0.1.0".into(),
+            host: "TESTPC".into(),
+            offline,
+            mode: if offline {
+                "OFFLINE (E:\\Windows)".into()
+            } else {
+                "LIVE (C:\\Windows)".into()
+            },
+            mode_reason: "test".into(),
+            detection_error: None,
+            other_candidates: vec![],
+            elevated: true,
+            winpe: offline,
+            days: 30,
+            now,
+            cutoff: add_secs(now, -30 * 86_400),
+            collectors: vec![
+                CollectorInfo {
+                    name: "Event logs".into(),
+                    status: "ok".into(),
+                    error: None,
+                    warnings: vec![],
+                },
+                CollectorInfo {
+                    name: "Boot and Startup Repair".into(),
+                    status: "ok".into(),
+                    error: None,
+                    warnings: vec![],
+                },
+            ],
+        }
+    }
+
+    fn load(files: &[(&str, String)], offline: bool) -> Inputs {
+        let map: HashMap<String, Vec<u8>> = files
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone().into_bytes()))
+            .collect();
+        Inputs::load(env(offline), &|rel: &str| map.get(rel).cloned())
+    }
+
+    fn ev(
+        time: &str,
+        channel: &str,
+        provider: &str,
+        id: u32,
+        level: &str,
+        data: &[(&str, &str)],
+        msg: &str,
+    ) -> String {
+        let d: Map<String, Value> = data
+            .iter()
+            .map(|(k, v)| (k.to_string(), Value::String(v.to_string())))
+            .collect();
+        serde_json::json!({
+            "time": time, "channel": channel, "provider": provider, "event_id": id, "level": level,
+            "record_id": 1, "computer": "TESTPC", "message": msg, "data": d
+        })
+        .to_string()
+    }
+
+    fn day(d: u32, h: u32) -> String {
+        format!("2026-12-{d:02}T{h:02}:00:00.000Z")
+    }
+
+    fn find<'a>(s: &'a Summary, id: &str) -> &'a CheckResult {
+        s.sections
+            .iter()
+            .flat_map(|x| &x.checks)
+            .find(|c| c.id == id)
+            .unwrap_or_else(|| panic!("no check {id}"))
+    }
+
+    fn assert_ascii_and_sections(text: &str) {
+        assert!(text.is_ascii(), "SUMMARY.txt must be ASCII");
+        for h in [
+            "BOOT FAILURES",
+            "CRASH HISTORY",
+            "HARDWARE SIGNALS",
+            "DUMP READINESS",
+            "STORAGE HEALTH",
+            "MEMORY CONFIG",
+            "DRIVERS",
+            "SYSTEM",
+            "TOP SUSPECTS",
+        ] {
+            assert!(text.contains(h), "missing section {h}");
+        }
+    }
+
+    // ---- (a) WHEA-heavy hardware scenario --------------------------------------------------
+
+    fn whea_files() -> Vec<(&'static str, String)> {
+        let mut lines = Vec::new();
+        for n in 0..12 {
+            lines.push(ev(
+                &day(1 + n % 10, 3),
+                "System",
+                "Microsoft-Windows-WHEA-Logger",
+                18,
+                "Error",
+                &[("ErrorSource", "0"), ("ApicId", "4"), ("ErrorType", "9")],
+                "",
+            ));
+        }
+        for n in 0..20 {
+            lines.push(ev(
+                &day(1 + n % 10, 5),
+                "System",
+                "Microsoft-Windows-WHEA-Logger",
+                19,
+                "Warning",
+                &[("ErrorSource", "1"), ("ApicId", "4")],
+                "",
+            ));
+        }
+        for n in 0..5 {
+            lines.push(ev(&day(2 + n, 8), "System", "Microsoft-Windows-WER-SystemErrorReporting", 1001, "Error",
+                &[("param1", "0x00000124 (0x0000000000000000, 0xffffb38b8e4ad028, 0x00000000be000000, 0x00000000800400a5)"),
+                  ("param2", "C:\\Windows\\Minidump\\120226-1-01.dmp")], ""));
+            lines.push(ev(
+                &day(2 + n, 8),
+                "System",
+                "Microsoft-Windows-Kernel-Power",
+                41,
+                "Critical",
+                &[
+                    ("BugcheckCode", "292"),
+                    ("PowerButtonTimestamp", "0"),
+                    ("SleepInProgress", "0"),
+                ],
+                "",
+            ));
+        }
+        let mem = serde_json::json!([
+            {"Capacity": 17179869184u64, "Speed": 2133, "ConfiguredClockSpeed": 3600, "SMBIOSMemoryType": 26, "PartNumber": "CMK16GX4M2B3600C18", "Manufacturer": "Corsair", "DeviceLocator": "DIMM_A2"},
+            {"Capacity": "17179869184", "Speed": "2133", "ConfiguredClockSpeed": "3600", "SMBIOSMemoryType": 26, "PartNumber": "CMK16GX4M2B3600C18", "Manufacturer": "Corsair", "DeviceLocator": "DIMM_B2"}
+        ]);
+        let inv: Vec<Value> = (0..5).map(|n| serde_json::json!({
+            "source": format!("C:\\Windows\\Minidump\\12{:02}26-1-01.dmp", 2 + n), "bytes": 1_234_567,
+            "modified": day(2 + n, 8), "copied_to": format!("dumps/minidump/{n}.dmp"), "note": ""})).collect();
+        vec![
+            (model::KEY_EVENTS_JSONL, lines.join("\n")),
+            ("system/cim/Win32_PhysicalMemory.json", mem.to_string()),
+            (model::REG_CRASH_CONTROL_JSON, r#"{"CrashDumpEnabled": 7, "AutoReboot": 1, "DumpFile": "%SystemRoot%\\MEMORY.DMP"}"#.into()),
+            (model::REG_MEMORY_MANAGEMENT_JSON, r#"{"PagingFiles": ["?:\\pagefile.sys"]}"#.into()),
+            (model::DUMP_INVENTORY_JSON, Value::Array(inv).to_string()),
+            ("system/cim/Win32_Volume.json", r#"[{"DriveLetter":"C:","FreeSpace":200000000000,"Capacity":500000000000,"FileSystem":"NTFS"}]"#.into()),
+            ("system/cim/MSFT_PhysicalDisk.json", r#"[{"FriendlyName":"Samsung SSD 980","MediaType":4,"BusType":17,"HealthStatus":0,"OperationalStatus":[2],"Size":500000000000,"DeviceId":"0"}]"#.into()),
+        ]
+    }
+
+    #[test]
+    fn whea_heavy_scenario() {
+        let i = load(&whea_files(), false);
+        let s = analyze(&i);
+        assert_eq!(find(&s, "hw.whea").status, CheckStatus::Bad);
+        assert!(
+            find(&s, "hw.whea").title.contains("12 fatal"),
+            "{:?}",
+            find(&s, "hw.whea")
+        );
+        assert!(
+            find(&s, "hw.whea")
+                .evidence
+                .iter()
+                .any(|e| e.contains("ONE core"))
+        );
+        let bsod = find(&s, "crash.bsod");
+        assert_eq!(bsod.status, CheckStatus::Bad);
+        assert!(
+            bsod.title.starts_with("5 BSOD(s)"),
+            "KP41 duplicates must not be counted: {}",
+            bsod.title
+        );
+        assert!(bsod.title.contains("WHEA_UNCORRECTABLE_ERROR"));
+        assert_eq!(find(&s, "memory.modules").status, CheckStatus::Warn);
+        assert_eq!(find(&s, "dump.config").status, CheckStatus::Ok);
+        assert_eq!(find(&s, "dump.pagefile").status, CheckStatus::Ok);
+        assert_eq!(find(&s, "dump.present").status, CheckStatus::Ok);
+        assert_eq!(find(&s, "storage.physical_disks").status, CheckStatus::Ok);
+        let top = &s.top_suspects[0];
+        assert!(top.title.contains("CPU/RAM/PSU"), "{top:?}");
+        assert_eq!(top.strength, "strong");
+        assert!(top.evidence.contains("0x124 x5"), "{}", top.evidence);
+        let text = render_text(&s);
+        assert_ascii_and_sections(&text);
+    }
+
+    // ---- (b) boot failure scenario -----------------------------------------------------------
+
+    fn boot_files() -> Vec<(&'static str, String)> {
+        let srt = serde_json::json!({
+            "last_successful_boot": "12/10/2026 7:15:02 AM (GMT)",
+            "repair_attempts": 6,
+            "sessions": [
+                {"system_disk": "\\Device\\Harddisk0", "windows_dir": "C:\\Windows", "autochk_run": "0", "root_cause_count": 1,
+                 "tests": [{"name": "Check for updates", "result": "Completed successfully.", "error_code": "0x0"},
+                           {"name": "Boot critical file test", "result": "Failed.", "error_code": "0x2"}],
+                 "root_causes": ["Boot critical file c:\\windows\\system32\\drivers\\badfilter.sys is corrupt."],
+                 "repair_actions": [{"name": "File repair", "result": "Failed.", "error_code": "0x2"}]},
+                {"system_disk": "\\Device\\Harddisk0", "windows_dir": "C:\\Windows", "autochk_run": "0", "root_cause_count": 1,
+                 "tests": [{"name": "Check for updates", "result": "Completed successfully.", "error_code": "0x0"},
+                           {"name": "Boot critical file test", "result": "Failed.", "error_code": "0x2"}],
+                 "root_causes": ["Boot critical file c:\\windows\\system32\\drivers\\badfilter.sys is corrupt."],
+                 "repair_actions": [{"name": "File repair", "result": "Failed.", "error_code": "0x2"}]}
+            ]
+        });
+        let lines = [
+            ev(
+                &day(9, 20),
+                "System",
+                "Microsoft-Windows-WindowsUpdateClient",
+                19,
+                "Information",
+                &[("updateTitle", "2026-12 Cumulative Update (KB5099999)")],
+                "",
+            ),
+            ev(
+                &day(10, 9),
+                "System",
+                "Microsoft-Windows-Kernel-Power",
+                41,
+                "Critical",
+                &[("BugcheckCode", "0"), ("PowerButtonTimestamp", "0")],
+                "",
+            ),
+            ev(
+                &day(10, 9),
+                "System",
+                "volmgr",
+                161,
+                "Error",
+                &[],
+                "Dump file creation failed due to error during dump creation.",
+            ),
+            ev(&day(11, 9), "System", "volmgr", 161, "Error", &[], ""),
+        ];
+        let svcs = serde_json::json!([
+            {"name": "badfilter", "display_name": "Bad Filter", "kind": "kernel_driver", "start": "boot", "state": null,
+             "image_path": "\\SystemRoot\\System32\\drivers\\badfilter.sys", "binary": "E:\\Windows\\System32\\drivers\\badfilter.sys",
+             "company": "Acme Corp", "file_version": "1.0", "file_modified": "2026-12-09T21:00:00Z"}
+        ]);
+        let bootstat = serde_json::json!([
+            {"source": "E:\\Windows\\bootstat.dat", "bytes": 67584, "modified": "2026-12-11T09:00:00Z", "copied_to": null, "note": ""},
+            {"source": "E:\\Windows\\System32\\config\\SYSTEM", "bytes": 0, "modified": "2026-12-11T09:00:00Z", "copied_to": null, "note": "empty hive"},
+            {"source": "E:\\Windows\\System32\\config\\RegBack\\SYSTEM", "bytes": 0, "modified": "2026-01-01T00:00:00Z", "copied_to": null, "note": "0-byte RegBack is normal since Win10 1803"},
+            {"source": "E:\\Windows\\System32\\config\\SAM", "bytes": 0, "modified": "", "copied_to": null, "note": "metadata unavailable: access denied"}
+        ]);
+        vec![
+            (SRT_SESSIONS_JSON, srt.to_string()),
+            (model::KEY_EVENTS_JSONL, lines.join("\n")),
+            (model::REG_CRASH_CONTROL_JSON, r#"{"CrashDumpEnabled": 0, "AutoReboot": 1}"#.into()),
+            (model::REG_MEMORY_MANAGEMENT_JSON, r#"{"PagingFiles": [""]}"#.into()),
+            (model::SERVICES_JSON, svcs.to_string()),
+            (model::BOOTSTAT_JSON, bootstat.to_string()),
+            (model::DUMP_INVENTORY_JSON, "[]".into()),
+            (REAGENT_XML, "<?xml version='1.0'?><WindowsRE version=\"2.0\"><WinreBCD id=\"{abc}\"/><InstallState state=\"1\"/></WindowsRE>".into()),
+        ]
+    }
+
+    #[test]
+    fn boot_failure_scenario() {
+        let i = load(&boot_files(), true);
+        let s = analyze(&i);
+        let srt = find(&s, "boot.startup_repair");
+        assert_eq!(srt.status, CheckStatus::Bad);
+        assert!(srt.title.contains("badfilter.sys"), "{}", srt.title);
+        assert!(
+            srt.evidence
+                .iter()
+                .any(|e| e.contains("Sessions 1-2 (identical)")),
+            "{:?}",
+            srt.evidence
+        );
+        assert!(srt.evidence.iter().any(|e| e.contains("file not found")));
+        let dc = find(&s, "dump.config");
+        assert_eq!(dc.status, CheckStatus::Bad);
+        assert!(
+            dc.evidence
+                .iter()
+                .any(|e| e.contains("CrashDumpEnabled /t REG_DWORD /d 3"))
+        );
+        assert!(
+            dc.evidence.iter().any(|e| e.contains("reg load HKLM\\OFF")),
+            "offline instructions"
+        );
+        assert_eq!(find(&s, "dump.write_failures").status, CheckStatus::Bad);
+        assert_eq!(
+            find(&s, "dump.pagefile").status,
+            CheckStatus::Warn,
+            "no pagefile but dumps disabled"
+        );
+        let bs = find(&s, "boot.hives_bootstat");
+        assert_eq!(bs.status, CheckStatus::Bad, "{bs:?}");
+        assert_eq!(
+            bs.evidence
+                .iter()
+                .filter(|e| e.contains("ZERO BYTES"))
+                .count(),
+            1,
+            "RegBack/unavailable are not corruption: {:?}",
+            bs.evidence
+        );
+        assert_eq!(find(&s, "boot.winre_bcd").title, "WinRE enabled");
+        let ri = find(&s, "drivers.recent_installs");
+        assert_eq!(ri.status, CheckStatus::Warn);
+        assert!(ri.evidence.iter().any(|e| e.contains("KB5099999")));
+        assert!(ri.evidence.iter().any(|e| e.contains("badfilter")));
+        let top = &s.top_suspects[0];
+        assert!(top.title.contains("badfilter.sys"), "{:?}", s.top_suspects);
+        assert!(s.suspect_notes.iter().any(|n| n.contains("DISABLED")));
+        assert_ascii_and_sections(&render_text(&s));
+    }
+
+    // ---- (c) offline: message="" everywhere, no CIM ----------------------------------------------
+
+    #[test]
+    fn offline_no_messages_no_cim() {
+        let lines = [
+            ev(
+                &day(5, 10),
+                "System",
+                "Microsoft-Windows-WER-SystemErrorReporting",
+                1001,
+                "2",
+                &[
+                    (
+                        "param1",
+                        "0x0000009f (0x0000000000000003, 0xffffc00f5a1c7060, 0xffff8000f08cfa30, 0xffffc00f6c8ba010)",
+                    ),
+                    ("param2", "C:\\Windows\\MEMORY.DMP"),
+                ],
+                "",
+            ),
+            ev(
+                &day(5, 10),
+                "Application",
+                "Windows Error Reporting",
+                1001,
+                "4",
+                &[
+                    ("Data0", "0"),
+                    ("Data1", "0"),
+                    ("Data2", "BlueScreen"),
+                    ("Data3", "Not available"),
+                    ("Data4", "0"),
+                    ("Data5", "10.0.22631.2.0.0.256.48"),
+                    ("Data6", "1033"),
+                    ("Data7", "9f"),
+                    ("Data8", "3"),
+                ],
+                "",
+            ),
+            ev(
+                &day(6, 10),
+                "Application",
+                "Windows Error Reporting",
+                1001,
+                "4",
+                &[
+                    ("Data0", "0"),
+                    ("Data1", "0"),
+                    ("Data2", "BlueScreen"),
+                    ("Data3", "x"),
+                    ("Data4", "0"),
+                    ("Data5", "10.0"),
+                    ("Data6", "1033"),
+                    ("Data7", "d1"),
+                    ("Data8", "0"),
+                ],
+                "",
+            ),
+            ev(
+                &day(5, 10),
+                "System",
+                "Microsoft-Windows-Kernel-Power",
+                41,
+                "1",
+                &[("BugcheckCode", "159"), ("PowerButtonTimestamp", "0")],
+                "",
+            ),
+            ev(
+                &day(7, 11),
+                "System",
+                "Microsoft-Windows-Kernel-Power",
+                41,
+                "1",
+                &[
+                    ("BugcheckCode", "0"),
+                    ("PowerButtonTimestamp", "133950000000000000"),
+                ],
+                "",
+            ),
+            ev(
+                &day(7, 11),
+                "System",
+                "EventLog",
+                6008,
+                "2",
+                &[("Data0", "11:02:03 AM"), ("Data1", "12/7/2026")],
+                "",
+            ),
+            ev(
+                &day(8, 12),
+                "Application",
+                "Application Error",
+                1000,
+                "2",
+                &[
+                    ("Data0", "game.exe"),
+                    ("Data1", "1.0"),
+                    ("Data2", "0"),
+                    ("Data3", "nvwgf2umx.dll"),
+                    ("Data4", "31.0"),
+                    ("Data5", "0"),
+                    ("Data6", "0xc0000005"),
+                ],
+                "",
+            ),
+            ev(
+                &day(8, 13),
+                "Application",
+                "Application Error",
+                1000,
+                "2",
+                &[
+                    ("AppName", "chrome.exe"),
+                    ("ModuleName", "ntdll.dll"),
+                    ("ExceptionCode", "c0000374"),
+                ],
+                "",
+            ),
+            ev(
+                &day(8, 14),
+                "System",
+                "Microsoft-Windows-WHEA-Logger",
+                19,
+                "3",
+                &[("ErrorSource", "1")],
+                "",
+            ),
+            ev(
+                "garbage",
+                "System",
+                "disk",
+                7,
+                "2",
+                &[("Data0", "\\Device\\Harddisk0\\DR0")],
+                "",
+            ),
+            ev(
+                &day(9, 1),
+                "System",
+                "Microsoft-Windows-Ntfs",
+                98,
+                "4",
+                &[("DriveName", "C:")],
+                "",
+            ),
+            ev(
+                &day(9, 2),
+                "System",
+                "Microsoft-Windows-Ntfs",
+                98,
+                "Information",
+                &[("DriveName", "D:")],
+                "Volume D: is healthy. No action is needed.",
+            ),
+        ];
+        let mut text = lines.join("\n");
+        text.push_str("\nnot json at all\n");
+        let files = vec![
+            (model::KEY_EVENTS_JSONL, text),
+            (model::REG_CRASH_CONTROL_JSON, r#"{"CrashDumpEnabled": "0x3", "AutoReboot": "1"}"#.into()),
+            (model::REG_BIOS_JSON, r#"{"BIOSVersion": "F2", "BIOSReleaseDate": "03/15/2019", "SystemManufacturer": "Gigabyte"}"#.into()),
+        ];
+        let i = load(&files, true);
+        assert_eq!(i.events_malformed, 1);
+        let s = analyze(&i);
+        let bsod = find(&s, "crash.bsod");
+        assert_eq!(bsod.status, CheckStatus::Bad);
+        assert!(
+            bsod.title.starts_with("2 BSOD(s)"),
+            "WER 9f dup + KP41 dup collapse, d1 separate: {}",
+            bsod.title
+        );
+        assert!(bsod.title.contains("DRIVER_POWER_STATE_FAILURE"));
+        assert!(bsod.title.contains("0xD1"));
+        let kp = find(&s, "crash.kernel_power_41");
+        assert!(kp.title.contains("1 forced power-off"), "{}", kp.title);
+        let apps = find(&s, "crash.apps");
+        assert!(
+            apps.evidence
+                .iter()
+                .any(|e| e.starts_with("nvwgf2umx.dll x1")),
+            "{:?}",
+            apps.evidence
+        );
+        assert!(apps.evidence.iter().any(|e| e.starts_with("ntdll.dll x1")));
+        let disk = find(&s, "hw.disk_events");
+        assert_eq!(disk.status, CheckStatus::Bad);
+        assert!(
+            disk.title.starts_with("1 disk/NTFS"),
+            "healthy Ntfs 98 ignored: {}",
+            disk.title
+        );
+        assert_eq!(
+            find(&s, "dump.config").title,
+            "CrashDumpEnabled=3: small memory dump (minidump)"
+        );
+        for id in [
+            "storage.physical_disks",
+            "memory.modules",
+            "drivers.problem_devices",
+            "system.defender",
+        ] {
+            let c = find(&s, id);
+            assert_eq!(c.status, CheckStatus::Unknown, "{id}");
+            assert!(
+                c.evidence.iter().any(|e| e.contains("offline")),
+                "{id}: {:?}",
+                c.evidence
+            );
+        }
+        assert_eq!(
+            find(&s, "system.bios").status,
+            CheckStatus::Warn,
+            "BIOS from 2019 is old"
+        );
+        assert_eq!(
+            find(&s, "boot.startup_repair").status,
+            CheckStatus::Ok,
+            "absent SrtTrail is not an error"
+        );
+        assert!(s.data_gaps.iter().any(|g| g.contains("offline")));
+        assert_ascii_and_sections(&render_text(&s));
+    }
+
+    // ---- (d) empty staging dir ---------------------------------------------------------------------
+
+    #[test]
+    fn empty_staging() {
+        let mut e = env(false);
+        e.collectors.clear();
+        let i = Inputs::load(e, &|_: &str| None);
+        let s = analyze(&i);
+        for c in s.sections.iter().flat_map(|x| &x.checks) {
+            assert!(
+                matches!(c.status, CheckStatus::Unknown | CheckStatus::Ok),
+                "{c:?}"
+            );
+            assert!(!c.title.is_empty(), "{c:?}");
+        }
+        assert!(s.top_suspects.is_empty());
+        assert!(s.suspect_notes.iter().any(|n| n.contains("thin")));
+        let text = render_text(&s);
+        assert_ascii_and_sections(&text);
+        assert!(serde_json::to_string(&s).is_ok());
+    }
+
+    #[test]
+    fn malformed_inputs_never_panic() {
+        let junk = vec![
+            (model::KEY_EVENTS_JSONL, "{\"event_id\": \"x\", \"data\": 5}\n[1,2]\n{}".to_string()),
+            (SRT_SESSIONS_JSON, r#"{"sessions": [{"tests": "nope", "root_causes": [1, null, "Registry is corrupt"]}], "repair_attempts": "7"}"#.into()),
+            (model::BOOTSTAT_JSON, "{".into()),
+            (model::DUMP_INVENTORY_JSON, r#"[{"source": 5, "bytes": "12"}, "x"]"#.into()),
+            (model::PENDING_REBOOT_JSON, r#"{"RebootPending": true, "PendingFileRenameOperations": ["\\??\\C:\\x"], "errors": ["x"]}"#.into()),
+            ("system/cim/Win32_PhysicalMemory.json", "".into()),
+            ("system/cim/MSFT_PhysicalDisk.json", r#"{"FriendlyName": "single object", "HealthStatus": "Warning", "OperationalStatus": "OK"}"#.into()),
+            ("system/cim/Win32_BIOS.json.error.txt", "PowerShell exploded\n".into()),
+            (model::REG_CRASH_CONTROL_JSON, "[]".into()),
+        ];
+        let i = load(&junk, false);
+        let s = analyze(&i);
+        assert_eq!(
+            find(&s, "boot.startup_repair").status,
+            CheckStatus::Bad,
+            "registry root cause"
+        );
+        assert_eq!(find(&s, "system.pending_reboot").status, CheckStatus::Warn);
+        assert_eq!(find(&s, "storage.physical_disks").status, CheckStatus::Warn);
+        assert!(
+            i.cim
+                .get("Win32_BIOS")
+                .unwrap()
+                .as_ref()
+                .unwrap_err()
+                .contains("PowerShell exploded")
+        );
+        assert_eq!(find(&s, "boot.hives_bootstat").status, CheckStatus::Unknown);
+        assert_ascii_and_sections(&render_text(&s));
+    }
+
+    #[test]
+    fn sysinfo_contract_details() {
+        let files = vec![
+            (model::REG_CRASH_CONTROL_JSON, r#"{"CrashDumpEnabled": 7}"#.to_string()),
+            (model::REG_MEMORY_MANAGEMENT_JSON, r#"{"PagingFiles": []}"#.into()),
+            ("system/cim/Win32_PageFileUsage.json", "[]".into()),
+            (model::PENDING_REBOOT_JSON, "{}".into()),
+            (REG_COMPUTER_NAME_JSON, r#"{"ComputerName": "GAMING-PC"}"#.into()),
+            ("system/cim/Win32_PnPEntity.json", "[]".into()),
+            ("system/cim/MSFT_StorageReliabilityCounter.json",
+             r#"[{"PhysicalDiskDeviceId":"0","FriendlyName":"WD Blue","Temperature":41,"Wear":3,"ReadErrorsUncorrected":2,"WriteErrorsUncorrected":0}]"#.into()),
+            (model::HOTFIXES_JSON, r#"[{"HotFixID":"KB5099999","InstalledOn":"2026-12-09"}]"#.into()),
+            ("system/cim/Win32_OperatingSystem.json", r#"[{"Caption":"Microsoft Windows 11 Pro","BuildNumber":"26100","LastBootUpTime":"2026-12-13T08:00:00Z","SystemDrive":"C:"}]"#.into()),
+        ];
+        let i = load(&files, false);
+        let s = analyze(&i);
+        assert_eq!(find(&s, "dump.pagefile").status, CheckStatus::Bad);
+        assert_eq!(find(&s, "system.pending_reboot").status, CheckStatus::Ok);
+        assert_eq!(find(&s, "drivers.problem_devices").status, CheckStatus::Ok);
+        let rel = find(&s, "storage.reliability");
+        assert_eq!(rel.status, CheckStatus::Bad);
+        assert!(
+            rel.evidence[0].starts_with("WD Blue:"),
+            "{:?}",
+            rel.evidence
+        );
+        assert!(find(&s, "system.uptime").title.contains("uptime 4.0 h"));
+        let text = render_text(&s);
+        assert!(text.contains("Host:       GAMING-PC (target install; tool ran on TESTPC)"));
+        assert!(
+            s.top_suspects.iter().any(|t| t.title.contains("storage")),
+            "{:?}",
+            s.top_suspects
+        );
+    }
+
+    // ---- unit pieces ----------------------------------------------------------------------------
+
+    #[test]
+    fn time_formats() {
+        let t = |s: &str| parse_time(s).map(fmt_ts);
+        assert_eq!(
+            t("2026-12-01T08:15:30.123Z").as_deref(),
+            Some("2026-12-01 08:15Z")
+        );
+        assert_eq!(
+            t("/Date(1764576930000)/").as_deref(),
+            Some("2025-12-01 08:15Z")
+        );
+        assert_eq!(
+            t("\\/Date(1764576930000)\\/").as_deref(),
+            Some("2025-12-01 08:15Z")
+        );
+        assert_eq!(
+            t("20231201081530.000000+060").as_deref(),
+            Some("2023-12-01 07:15Z")
+        );
+        assert_eq!(t("20231201").as_deref(), Some("2023-12-01 00:00Z"));
+        assert_eq!(
+            t("12/10/2026 7:15:02 PM (GMT)").as_deref(),
+            Some("2026-12-10 19:15Z")
+        );
+        assert_eq!(
+            t("12/10/2026 12:05:00 AM").as_deref(),
+            Some("2026-12-10 00:05Z")
+        );
+        assert_eq!(
+            t("2026/12/01 08:15:30.123").as_deref(),
+            Some("2026-12-01 08:15Z")
+        );
+        assert_eq!(t("03/15/2019").as_deref(), Some("2019-03-15 00:00Z"));
+        assert_eq!(t("").as_deref(), None);
+        assert_eq!(t("garbage").as_deref(), None);
+        assert_eq!(
+            val_time(&serde_json::json!({"value": "/Date(0)/", "DateTime": "x"}))
+                .map(fmt_ts)
+                .as_deref(),
+            Some("1970-01-01 00:00Z")
+        );
+        assert_eq!(civil_from_days(days_from_civil(2024, 2, 29)), (2024, 2, 29));
+    }
+
+    #[test]
+    fn stop_code_table() {
+        assert!(STOP_CODES.len() >= 40);
+        for c in [
+            0x0A, 0x1A, 0x1E, 0x3B, 0x50, 0x7E, 0x7F, 0x9F, 0xA0, 0xC2, 0xC5, 0xD1, 0xEF, 0xF4,
+            0x101, 0x116, 0x117, 0x119, 0x124, 0x133, 0x139, 0x13A, 0x154, 0x15F, 0x1C7, 0x7B,
+            0xED, 0x24, 0x77, 0x7A, 0x93, 0x109, 0x10D, 0x113, 0x141, 0x144, 0x14F, 0x1CA, 0x19,
+            0x9C,
+        ] {
+            assert!(stop_code(c).is_some(), "missing {c:#x}");
+        }
+        assert_eq!(
+            stop_code(0x1000007E).map(|s| s.name),
+            Some("SYSTEM_THREAD_EXCEPTION_NOT_HANDLED")
+        );
+        let mut seen = BTreeSet::new();
+        assert!(
+            STOP_CODES
+                .iter()
+                .all(|s| seen.insert(s.code) && s.hint.is_ascii()),
+            "duplicate or non-ASCII"
+        );
+        assert_eq!(
+            parse_bugcheck_text("0x0000009f (0x3, 0x4)"),
+            Some((0x9F, vec!["0x3".into(), "0x4".into()]))
+        );
+        assert_eq!(parse_bugcheck_text("9f"), Some((0x9F, vec![])));
+        assert_eq!(parse_bugcheck_text("0x0"), None);
+    }
+
+    #[test]
+    fn bugcheck_from_message_only() {
+        let line = ev(
+            &day(3, 3),
+            "System",
+            "Microsoft-Windows-WER-SystemErrorReporting",
+            1001,
+            "Error",
+            &[],
+            "The computer has rebooted from a bugcheck.  The bugcheck was: 0x00000133 (0x0000000000000001, 0x0000000000001e00, 0xfffff8057a2fb320, 0x0000000000000000). A dump was saved in: C:\\Windows\\MEMORY.DMP. Report Id: x.",
+        );
+        let (evs, _) = parse_events(&line);
+        let b = bsod_from_bugcheck(&evs[0]).unwrap();
+        assert_eq!(b.code, 0x133);
+        assert_eq!(b.params.len(), 4);
+        assert_eq!(b.dump.as_deref(), Some("C:\\Windows\\MEMORY.DMP"));
+        let app = ev(
+            &day(3, 3),
+            "Application",
+            "Application Error",
+            1000,
+            "Error",
+            &[],
+            "Faulting application name: foo.exe, version: 1.0.0.0, time stamp: 0x1\nFaulting module name: bar.dll, version: 2.0, time stamp: 0x2\nException code: 0xc0000005",
+        );
+        let (evs, _) = parse_events(&app);
+        let c = app_crash_from(&evs[0]);
+        assert_eq!(
+            (c.app.as_str(), c.module.as_str(), c.exception.as_str()),
+            ("foo.exe", "bar.dll", "0xc0000005")
+        );
+    }
+
+    #[test]
+    fn srt_text_fallback_and_root_causes() {
+        let t = "Startup Repair diagnosis and repair log\r\n---------------------------\r\nLast successful boot time: 12/1/2026 8:00:00 AM (GMT)\r\nNumber of repair attempts: 6\r\n\r\nSession details\r\n---------------------------\r\nSystem Disk = \\Device\\Harddisk0\r\nWindows directory = C:\\Windows\r\nAutoChk Run = 0\r\nNumber of root causes = 1\r\n\r\nTest Performed: \r\n---------------------------\r\nName: Check for updates\r\nResult: Completed successfully. Error code =  0x0\r\nTime taken = 0 ms\r\n\r\nTest Performed: \r\n---------------------------\r\nName: Disk metadata test\r\nResult: Completed successfully. Error code =  0x0\r\nTime taken = 15 ms\r\n\r\nRoot cause found: \r\n---------------------------\r\nA patch is preventing the system from starting.\r\n\r\nRepair action: Uninstall latest updates\r\nResult: Failed. Error code =  0x490\r\nTime taken = 120000 ms\r\n\r\n---------------------------\r\n---------------------------\r\n";
+        let log = parse_srt_text(t);
+        assert_eq!(log.repair_attempts, Some(6));
+        assert_eq!(log.sessions.len(), 1);
+        let s = &log.sessions[0];
+        assert_eq!(s.tests.len(), 2);
+        assert_eq!(
+            s.root_causes,
+            vec!["A patch is preventing the system from starting.".to_string()]
+        );
+        assert_eq!(s.repair_actions[0].error_code.as_deref(), Some("0x490"));
+        assert!(s.repair_actions[0].failed());
+        assert!(!s.tests[0].failed());
+        // Loader falls back to the raw text when srt_sessions.json is missing.
+        let i = load(&[(SRT_TRAIL_TXT, t.to_string())], true);
+        assert!(i.srt_source.contains("parsed here"));
+        let r = check_srt(&i, &Facts::default());
+        assert_eq!(r.status, CheckStatus::Bad);
+        assert!(r.evidence.iter().any(|e| e.contains("Uninstall Updates")));
+
+        assert_eq!(
+            classify_root_cause(
+                "Boot critical file c:\\windows\\system32\\drivers\\vsock.sys is corrupt."
+            ),
+            RootCause::CorruptFile("vsock.sys".into())
+        );
+        assert_eq!(
+            classify_root_cause("Unknown Bugcheck: Bugcheck 7e. Parameters = 0xffffffffc0000005"),
+            RootCause::Bugcheck(0x7E)
+        );
+        assert_eq!(
+            classify_root_cause("Boot configuration data store is corrupted."),
+            RootCause::Bcd
+        );
+        assert_eq!(
+            classify_root_cause("Registry is corrupted."),
+            RootCause::Registry
+        );
+        assert_eq!(
+            classify_root_cause("Disk metadata is corrupted."),
+            RootCause::Disk
+        );
+        assert_eq!(
+            classify_root_cause(
+                "Unspecified changes to system configuration might have caused the problem."
+            ),
+            RootCause::Unspecified
+        );
+        assert_eq!(
+            classify_root_cause("No root cause found"),
+            RootCause::NoneFound
+        );
+    }
+
+    #[test]
+    fn misc_parsers() {
+        assert_eq!(
+            reagent_xml_enabled(
+                "<WindowsRE><WinreBCD id=\"{x}\"/><InstallState state=\"0\"/></WindowsRE>"
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            reagent_xml_enabled("<WindowsRE><WinreBCD id=\"{1234}\"/></WindowsRE>"),
+            Some(true)
+        );
+        assert_eq!(bad_sector_kb("     1,024 kb in bad sectors."), Some(1024));
+        assert_eq!(bad_sector_kb("0 kb in bad sectors"), Some(0));
+        let log = ">>>  [Device Install (Hardware initiated) - PCI\\VEN_10DE&DEV_2484]\n>>>  Section start 2026/12/09 22:15:30.123\n<<<  Section end 2026/12/09 22:16:00.000\n>>>  [Boot Session: 2026/12/01 08:00:00.500]\n";
+        let c = parse_setupapi(log);
+        assert_eq!(c.len(), 1);
+        assert!(c[0].local && c[0].what.contains("VEN_10DE"));
+        let bcd = "Windows Boot Loader\n-------------------\nidentifier              {current}\ndevice                  unknown\nosdevice                partition=C:\nrecoveryenabled         No\n\n";
+        let l = bcd_loaders(bcd);
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].0, "{current}");
+        let mut out = String::new();
+        wrap(&mut out, &"word ".repeat(60), "  - ", "    ");
+        assert!(out.lines().all(|l| l.len() <= WIDTH));
+        assert_eq!(
+            ascii("Intel\u{00AE} Core\u{2122} 90\u{00B0}C \u{00E9}"),
+            "Intel(R) Core(TM) 90degC ?"
+        );
+    }
+
+    // ---- end to end ----------------------------------------------------------------------------
+
+    #[test]
+    fn end_to_end_writes_summary() {
+        use crate::model::{CollectorEntry, Options, Totals};
+        use crate::target::{Detection, Target};
+        let ctx = crate::ctx::tests::test_ctx("analysis");
+        let mut files: BTreeMap<&str, String> = BTreeMap::new();
+        for (rel, content) in whea_files().into_iter().chain(boot_files()) {
+            // Both scenarios have events: merge them; other files: boot scenario wins.
+            match files.get_mut(rel) {
+                Some(existing) if rel == model::KEY_EVENTS_JSONL => {
+                    existing.push('\n');
+                    existing.push_str(&content);
+                }
+                _ => {
+                    files.insert(rel, content);
+                }
+            }
+        }
+        for (rel, content) in files {
+            let p = ctx.staging.join(rel.replace('/', "\\"));
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, content).unwrap();
+        }
+        let manifest = Manifest {
+            tool: "crashlogs".into(),
+            version: "0.1.0".into(),
+            args: vec![],
+            host: "E2EHOST".into(),
+            elevated: false,
+            started: NOW.into(),
+            finished: String::new(),
+            duration_ms: 0,
+            detection: Detection {
+                target: Target::Live,
+                reason: "test".into(),
+                other_candidates: vec![],
+                winpe: false,
+                error: None,
+            },
+            options: Options::default(),
+            output_dir: String::new(),
+            output_dir_reason: String::new(),
+            collectors: vec![CollectorEntry {
+                name: "Event logs".into(),
+                status: CollectorStatus::Timeout,
+                duration_ms: 1,
+                notes: vec![],
+                warnings: vec![],
+                error: Some("timed out after 300s".into()),
+                files: vec![],
+            }],
+            analysis: None,
+            totals: Totals::default(),
+        };
+        run(&ctx.scoped("analysis"), &manifest).unwrap();
+        let text = std::fs::read_to_string(ctx.staging.join(SUMMARY_TXT)).unwrap();
+        assert_ascii_and_sections(&text);
+        assert!(text.contains("Host:       E2EHOST"));
+        assert!(text.contains("[timeout] Event logs: timed out after 300s"));
+        assert!(text.contains("[BAD]  Startup Repair failed"));
+        assert!(text.contains("WHEA_UNCORRECTABLE_ERROR"));
+        let json: Value =
+            serde_json::from_str(&std::fs::read_to_string(ctx.staging.join(SUMMARY_JSON)).unwrap())
+                .unwrap();
+        assert_eq!(json["sections"].as_array().map(Vec::len), Some(8));
+        assert!(
+            json["top_suspects"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        );
+        assert!(
+            ctx.files_of("analysis")
+                .iter()
+                .any(|f| f.path == SUMMARY_TXT)
+        );
+        let _ = std::fs::remove_dir_all(&ctx.staging);
+    }
 }
