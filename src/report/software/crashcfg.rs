@@ -195,11 +195,11 @@ pub fn run(inp: &Inputs, out: &mut Out) {
             if t == 0 {
                 out.finding(
                     Finding::new(
-                        Severity::Warn,
+                        Severity::Bad,
                         "Crash dumps are disabled (CrashDumpEnabled = 0): BSODs leave no dump to analyse",
                     )
                     .detail("Settings > System > About > Advanced system settings > Startup and Recovery: set 'Automatic memory dump'")
-                    .score(2),
+                    .score(6),
                 );
             }
             data.insert(
@@ -269,7 +269,7 @@ pub fn run(inp: &Inputs, out: &mut Out) {
     if dumps_wanted && dedicated.is_none() && pagefile_known && !any_pagefile {
         out.finding(
             Finding::new(
-                Severity::Warn,
+                Severity::Bad,
                 "No page file: Windows cannot write a crash dump, so BSODs leave no minidump",
             )
             .detail("MemoryManagement\\PagingFiles is empty and no page file is in use")
@@ -277,7 +277,7 @@ pub fn run(inp: &Inputs, out: &mut Out) {
             .detail(format!(
                 "fix: System Properties > Performance > Virtual memory: 'System managed size' on {system_drive}"
             ))
-            .score(2),
+            .score(6),
         );
     } else if dumps_wanted && dedicated.is_none() && any_pagefile && !on_boot && !paging.is_empty()
     {
@@ -485,7 +485,7 @@ mod tests {
             .iter()
             .find(|f| f.title.starts_with("No page file"))
             .expect("no-pagefile finding");
-        assert_eq!(f.severity, Severity::Warn);
+        assert_eq!(f.severity, Severity::Bad);
         assert!(
             r.findings
                 .iter()

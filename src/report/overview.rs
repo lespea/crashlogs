@@ -11,6 +11,43 @@ use crate::model::{SUMMARY_JSON, Status};
 
 pub struct Overview;
 
+/// The collector's summary.json checks that a report section analyses in more depth: their
+/// verdict is shown here as info, not ranked a second time next to the section's finding.
+fn covered_by(check_id: &str) -> Option<&'static str> {
+    Some(match check_id {
+        "crash.bsod"
+        | "crash.kernel_power_41"
+        | "crash.unexpected_shutdown_6008"
+        | "crash.per_day"
+        | "crash.apps"
+        | "crash.services"
+        | "hw.gpu_tdr"
+        | "hw.disk_events"
+        | "hw.thermal"
+        | "hw.memory_diagnostic"
+        | "dump.write_failures"
+        | "drivers.boot_load_failures" => "Event logs and timeline",
+        "hw.whea"
+        | "hw.hwinfo"
+        | "hw.stress"
+        | "memory.modules"
+        | "storage.smart"
+        | "storage.physical_disks"
+        | "storage.reliability"
+        | "system.bios" => "Hardware and power",
+        "dump.config"
+        | "dump.pagefile"
+        | "drivers.problem_devices"
+        | "drivers.third_party"
+        | "drivers.verifier"
+        | "drivers.recent_installs"
+        | "boot.startup_repair"
+        | "boot.winre_bcd" => "Drivers and software",
+        "dump.present" => "Crash dumps",
+        _ => return None,
+    })
+}
+
 impl Section for Overview {
     fn id(&self) -> &'static str {
         "overview"
@@ -99,13 +136,21 @@ impl Section for Overview {
                 .flatten();
             for c in checks {
                 let status = c.get("status").and_then(Value::as_str).unwrap_or("");
-                let sev = match status.to_ascii_lowercase().as_str() {
+                let mut sev = match status.to_ascii_lowercase().as_str() {
                     "bad" => Severity::Bad,
                     "warn" => Severity::Warn,
                     _ => continue,
                 };
+                let id = c.get("id").and_then(Value::as_str).unwrap_or("");
                 let title = c.get("title").and_then(Value::as_str).unwrap_or("?");
-                let mut f = Finding::new(sev, format!("SUMMARY: {title}"));
+                let mut title = format!("SUMMARY: {title}");
+                // A deeper section reports this itself: keep the verdict here for reference,
+                // but out of the ranked list so it isn't there twice.
+                if let Some(section) = covered_by(id) {
+                    sev = Severity::Info;
+                    let _ = write!(title, " (see {section})");
+                }
+                let mut f = Finding::new(sev, title);
                 for e in c
                     .get("evidence")
                     .and_then(Value::as_array)

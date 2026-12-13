@@ -762,9 +762,17 @@ mod tests {
             done.push(e.name.clone());
         });
         assert!(e.iter().all(|e| e.status == Status::Ok));
+        // Every job sleeps the same time, so the two workers pop in pairs and
+        // record their start from their own threads: order within a pair is
+        // a race, the order of the pairs is not.
+        let started = track.started.lock().unwrap().clone();
+        assert_eq!(started.len(), 6, "{started:?}");
+        let mut pairs: Vec<Vec<&str>> = started.chunks(2).map(|c| c.to_vec()).collect();
+        pairs.iter_mut().for_each(|p| p.sort_unstable());
         assert_eq!(
-            *track.started.lock().unwrap(),
-            ["longer", "long", "mid", "tie-a", "tie-b", "short"]
+            pairs,
+            [["long", "longer"], ["mid", "tie-a"], ["short", "tie-b"]],
+            "{started:?}"
         );
         assert_eq!(
             track.max.load(Ordering::SeqCst),
