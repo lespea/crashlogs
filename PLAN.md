@@ -1,0 +1,273 @@
+# crashlogs — plan
+
+A single `crashlogs.exe` that a non-technical user double-clicks on a crashing Windows PC. It
+elevates (UAC), collects crash evidence and system state, runs some sanity checks, and writes
+one `crashlogs-<HOST>-<YYYYMMDD-HHMMSS>.tar.zst` file that can be sent back for analysis.
+
+## What the screenshot tells us
+
+The example crash is the WinRE screen "Your device ran into a problem and couldn't be repaired",
+with log `E:\WINDOWS\System32\Logfiles\Srt\SrtTrail.txt`. So Windows failed to **boot** and
+Automatic Repair gave up. It is not just a BSOD while running. The `E:` is only because WinRE
+assigns different drive letters. Common causes: a failing or flaky system disk, a corrupt
+BCD/boot config or filesystem, a bad driver or update, or repeated BSODs during boot. Because of
+that the tool:
+
+- always collects the Startup Repair logs (`System32\LogFiles\Srt\*`), boot config, WinRE status,
+  chkdsk results and disk health, and puts the SrtTrail "Root cause" lines first in SUMMARY.txt;
+- has an **offline mode** so it still works when Windows won't boot: run it from the WinRE
+  Command Prompt (Troubleshoot → Advanced options → Command Prompt) off a USB stick, pointed at the
+  offline Windows drive.
+
+## Decisions
+
+| Topic | Choice | Why |
+|---|---|---|
+| Archive | `tar` + `zstd` crates → `.tar.zst` (multithreaded, level 12 by default, `--level`) | Standard format. zar-rs is a custom format that `tar`, `zstd` and 7-Zip can't open, and it is ~5 weeks old and mostly unreviewed AI-written code. |
+| Unpacking on our side | `crashlogs unpack <file> [dir]` subcommand | Windows `tar` may not have zstd built in, so the tool can unpack its own archives. |
+| Event logs | `windows` crate: `EvtExportLog` (raw .evtx) + `EvtQuery`/`EvtRender`/`EvtFormatMessage` (rendered key events) | Exports live channels without locking problems, and `EvtFormatMessage` gives the real Event Viewer message text. The `evtx` crate is only a parser for .evtx files and can't render messages, so it isn't needed. |
+| Event logs (offline mode) | Copy raw `.evtx` from `<drive>\Windows\System32\winevt\Logs`, render key events with the **`evtx` crate** | Offline, the event log service isn't running for that install, but the files aren't locked. The `evtx` crate gives event data fields without message text, which is enough for IDs and bugcheck codes. |
+| Registry | `windows-registry` crate for the values the checks read, `reg export` for raw .reg dumps | Typed reads where they matter, full fidelity elsewhere. |
+| WMI/CIM & misc | Shell out to `powershell -NoProfile -Command ... \| ConvertTo-Json` and built-in tools | Most robust, least code. Every subprocess has a timeout. |
+| Elevation | Embedded manifest `requireAdministrator` (`embed-manifest` build dep) | Double-click → UAC prompt → done. |
+| Runtime deps | Static CRT (`.cargo/config.toml`: `+crt-static`) | Runs without the VC++ redistributable. |
+| Output location | Same folder as the exe (fallback: Desktop, then `%TEMP%`), `--out` to override | When elevated as a different admin account, "Desktop" can be the wrong profile. |
+| Privacy | Security log and full `MEMORY.DMP` are **off** by default (`--include-security`, `--include-full-dump`) | Both can hold sensitive data and the full dump can be many GB. |
+
+## Behaviour
+
+1. Banner, admin check (warn and continue with reduced collection if not elevated).
+2. Create a staging dir in `%TEMP%\crashlogs-<ts>`.
+3. Run collectors (slow ones in parallel threads). Each collector:
+   - is isolated: errors and panics (`catch_unwind`) are caught, logged, and never abort the run;
+   - has a time budget; subprocesses are killed on timeout;
+   - prints one progress line: `[ok] Event logs (12.3s)` / `[warn] dxdiag: timed out`.
+4. Run checks → `SUMMARY.txt` (top of the archive, human-readable) + `summary.json`.
+5. Write `manifest.json` (tool version, args, per-collector status/duration/files/errors, sizes) and
+   `collector.log`.
+6. Stream staging dir → `.tar.zst`, delete staging, print the path, open Explorer with the file
+   selected, "Press Enter to close".
+
+CLI (clap): `--days N` (default 30), `--out DIR`, `--level N`, `--include-full-dump`,
+`--include-security`, `--deep`, `--no-open`, `--no-pause`, `--offline <DRIVE>`, subcommand `unpack`.
+
+### Offline mode (Windows won't boot)
+
+- **Fully automatic, with no prompts and no flags needed** (the user may not be around to answer
+  questions). `target::detect()`:
+  1. `--offline <DRIVE>` given → offline on that drive.
+  2. WinPE/WinRE detected (`HKLM\SYSTEM\CurrentControlSet\Control\MiniNT` exists, or
+     `%SystemDrive%` is `X:`) → offline. Scan C:–Z: (skipping the WinPE drive) for
+     `\Windows\System32\config\SYSTEM`. If several match, pick the one whose SYSTEM hive was
+     modified most recently and list the others in the manifest. If none match, still write an
+     archive with the WinPE-side info and a clear error in SUMMARY.txt.
+  3. Otherwise → live.
+  The detected mode and why are printed in the banner, and recorded in the manifest and SUMMARY.txt.
+- Output location offline: next to the exe (the USB stick). If that isn't writable, the first
+  writable non-WinPE drive that isn't the target, and failing that the target drive's root.
+  WinRE has no Explorer, so the tool prints the full path in big letters and waits for Enter.
+- The README for the brother explains how to start it from WinRE: Troubleshoot → Advanced options
+  → Command Prompt, type `notepad` and use File → Open to find the USB drive letter, then run
+  `D:\crashlogs.exe`.
+- Collectors used offline: raw `.evtx` copy plus `evtx`-crate key events, all file collectors
+  rooted at the offline drive, offline registry via `RegLoadAppKey` on copies of the `SYSTEM` and
+  `SOFTWARE` hives (dump config, drivers/services with start type, installed programs, BIOS info),
+  `bcdedit /enum all`, `reagentc /info`, `dism /image:<drive>\ /get-packages`, and
+  `chkdsk <drive> /scan` (read-only) only with `--deep`.
+- Skipped offline (marked `[skip] offline`): CIM/PowerShell, msinfo32, dxdiag, tasklist,
+  powercfg, live `EvtExportLog`.
+- The scaffold must build and run on plain WinPE: static CRT only, no PowerShell dependency in the
+  offline path, and graceful handling of missing system DLLs or APIs.
+
+## Archive layout
+
+```
+SUMMARY.txt                 human-readable findings (see Checks)
+summary.json
+manifest.json
+collector.log
+events/
+  raw/<Channel>.evtx        EvtExportLog, last --days days
+  key_events.jsonl          rendered, filtered crash-relevant events (schema below)
+  key_events.txt            same, as a sorted text timeline
+dumps/
+  minidump/*.dmp            C:\Windows\Minidump (all)
+  LiveKernelReports/**      newest 10 files, ≤ 512 MB each
+  MEMORY.DMP                only with --include-full-dump
+wer/
+  ReportArchive/**, ReportQueue/**   Report.wer + small files; .dmp/.hdmp ≤ 256 MB, newest 20
+  CrashDumps/**             %LOCALAPPDATA%\CrashDumps for each profile, newest 20, ≤ 256 MB
+system/
+  systeminfo.txt, msinfo32.nfo, dxdiag.txt, driverquery.csv, pnputil_*.txt,
+  tasklist.txt, services.json, installed_programs.json, hotfixes.json,
+  bcdedit.txt, verifier.txt, powercfg_*.txt|html, ipconfig.txt, env.txt
+  cim/<Class>.json          BIOS, BaseBoard, Processor, PhysicalMemory, VideoController,
+                            DiskDrive, PhysicalDisk, StorageReliabilityCounter, Volume,
+                            PnPEntity (problem devices), ReliabilityRecords, OperatingSystem,
+                            ComputerSystem, ThermalZone (best effort)
+registry/*.reg              CrashControl, Memory Management, GraphicsDrivers (TDR),
+                            WER, Uninstall, Run keys, BIOS description
+logs/
+  setupapi.dev.log, setupapi.app.log, CBS.log (last 50 MB), dism.log (last 20 MB)
+  srt/*                     System32\LogFiles\Srt (SrtTrail.txt — Startup Repair)
+  ntbtlog.txt               if boot logging was on
+  Panther/*.log             setup/upgrade logs, ≤ 20 MB each
+boot/
+  bcdedit_enum_all.txt, reagentc_info.txt, bootstat (file metadata only)
+```
+
+### Event channels exported (raw .evtx)
+
+System, Application, Setup, Microsoft-Windows-Kernel-Power/Thermal-Operational,
+Microsoft-Windows-Kernel-WHEA/Operational, Microsoft-Windows-Kernel-WHEA/Errors,
+Microsoft-Windows-Kernel-Boot/Operational, Microsoft-Windows-Kernel-PnP/Configuration,
+Microsoft-Windows-Diagnostics-Performance/Operational,
+Microsoft-Windows-DriverFrameworks-UserMode/Operational, Microsoft-Windows-Ntfs/Operational,
+Microsoft-Windows-StorPort/Operational, Microsoft-Windows-Resource-Exhaustion-Detector/Operational,
+Microsoft-Windows-WER-Diag/Operational, Microsoft-Windows-WindowsUpdateClient/Operational,
+Microsoft-Windows-Windows Defender/Operational, Microsoft-Windows-MemoryDiagnostics-Results/Debug,
+plus Security only with `--include-security`. Channels that don't exist are skipped (`[skip]`).
+
+### Key events (rendered into key_events.jsonl)
+
+| Source / ID | Meaning |
+|---|---|
+| Kernel-Power 41 | Unexpected reboot; `BugcheckCode` 0 ⇒ hard power loss/hang (PSU, thermals, hardware) |
+| EventLog 6008 | Previous shutdown was unexpected |
+| BugCheck 1001 / WER 1001 (BlueScreen) | BSOD with code, params, dump path |
+| WHEA-Logger 1, 17, 18, 19, 47 | Hardware errors (CPU/cache/RAM/PCIe) |
+| Display 4101, nvlddmkm 13/14/153, amdkmdag | GPU driver timeout/reset (TDR) |
+| disk 7/51/153, Ntfs 55/98/137, volmgr 161/45/46 | Storage errors; volmgr 161 = dump creation failed |
+| Application Error 1000, Application Hang 1002 | App crashes/hangs |
+| Service Control Manager 7031/7034 | Services crashing |
+| Kernel-Boot / Kernel-General 12/13 | Boot and shutdown times |
+| MemoryDiagnostics-Results 1101/1201 | Windows Memory Diagnostic results |
+| Kernel-Power 137/125 (thermal), Resource-Exhaustion 2004 | Thermal events, low memory |
+| Wininit 1001, Chkdsk 26212/26214/26226 | chkdsk results from boot-time checks |
+| Kernel-Boot 20/27/30/153, Kernel-PnP 219 | Boot phases, driver load failures at boot |
+| User32 1074, Kernel-General 12/13 | Clean restarts (who started them) vs dirty ones |
+| WindowsUpdateClient 19/20, Setup 2/4 | Updates installed or failed right before crashes |
+
+Schema, one object per line:
+`{"time":"RFC3339","channel":"","provider":"","event_id":0,"level":"","record_id":0,"computer":"","message":"","data":{"Name":"value"}}`
+
+## Checks → SUMMARY.txt
+
+Each check prints `OK / WARN / BAD / UNKNOWN` plus one or two lines of evidence:
+
+- **Boot failures (first):** each SrtTrail.txt session with its date, "Root cause found" and
+  the tests that failed; BCD sanity (`{default}` device/osdevice resolve, `recoveryenabled`);
+  WinRE enabled; boot-time chkdsk results; updates or driver installs within 48h before the
+  first failure.
+- **Crash history:** counts and timeline of BSODs by bugcheck code with names (0x124 WHEA,
+  0x9F, 0x133, 0x1A, 0x50, 0x3B, 0x7E, 0xD1, 0x116/0x117 TDR, 0xEF, 0x139, …), Kernel-Power 41
+  with code 0 vs non-zero, 6008 unexpected shutdowns, app crashes grouped by faulting module.
+- **Hardware signals:** WHEA error counts by type, TDR count, disk/NTFS error counts, memory
+  diagnostic results, thermal events.
+- **Dump readiness:** `CrashDumpEnabled`, `AutoReboot`, pagefile on the system drive and big
+  enough for the configured dump type, free space on C:, volmgr 161 ⇒ "dumps are failing to
+  write". If dumps are disabled, say how to turn small memory dumps on.
+- **Storage health:** PhysicalDisk HealthStatus/OperationalStatus, reliability counters
+  (temperature, wear, read/write errors uncorrected), free space per volume.
+- **Memory config:** module count/mixing (different part numbers/speeds), ConfiguredClockSpeed
+  vs Speed ⇒ XMP/EXPO overclock hint.
+- **Drivers:** devices with a problem code; non-Microsoft kernel drivers sorted by date, flagging
+  ones older than 5 years; Driver Verifier active.
+- **System:** OS build, uptime, last boot, BIOS version and date, pending reboot, Defender status.
+
+## Code layout
+
+```
+Cargo.toml, build.rs (manifest), .cargo/config.toml (crt-static)
+src/main.rs           CLI, banner, orchestration, final prompt
+src/ctx.rs            Ctx { staging, days, flags, log }, helpers: run_cmd_with_timeout,
+                      copy_capped, write_json, powershell_json
+src/runner.rs         Collector trait, parallel runner, catch_unwind, manifest entries
+src/archive.rs        tar.zst writer + unpack
+src/collectors/eventlog.rs   EvtExportLog + key events
+src/collectors/files.rs      dumps, WER, LiveKernelReports, setupapi/CBS/dism logs
+src/collectors/sysinfo.rs    commands, CIM queries, registry exports (live + offline hives)
+src/collectors/boot.rs       Srt logs, bcdedit, reagentc, ntbtlog, Panther
+src/target.rs                Live vs Offline{root}, WinPE detection, drive scan
+src/analysis.rs              checks → SUMMARY.txt / summary.json (pure functions, unit-tested)
+```
+
+Dependencies: `windows` (Win32_System_EventLog, Win32_Foundation, Win32_Security,
+Win32_UI_Shell, Win32_System_Registry, …), `windows-registry`, `evtx`, `tar`, `zstd` (feature `zstdmt`), `clap`, `serde`,
+`serde_json`, `jiff` or `chrono`, `anyhow`, `walkdir`. Build dep `embed-manifest`.
+
+## Execution with subagents
+
+1. **Scaffold** (one agent, first): Cargo setup, manifest, static CRT, `ctx`, `target`, `runner`,
+   `archive`, `main`, stub collectors, the `key_events.jsonl` schema type, and `unpack`. Done when
+   it builds, runs, and produces a valid `.tar.zst` containing `manifest.json`, in both live and
+   `--offline C:` modes.
+2. **In parallel** (five agents, each owns one file, no overlap):
+   A `eventlog.rs` (live + offline) · B `files.rs` · C `sysinfo.rs` · D `boot.rs` ·
+   E `analysis.rs` (codes against the documented schemas plus fixture JSON/XML/SrtTrail
+   samples, with unit tests).
+3. **Integrate + validate:** `cargo clippy -D warnings`, `cargo test`, release build. Run it
+   non-elevated here, elevated once you approve the UAC prompt, and in `--offline C:` mode (a good
+   approximation of WinRE). Then `crashlogs unpack` and inspect `SUMMARY.txt` and the manifest for
+   failed collectors. Then one independent review agent reads the code for bugs (timeouts, path
+   handling, huge-file caps, panics, WinPE-only assumptions).
+4. Hand over `target\release\crashlogs.exe` plus a short README for your brother.
+
+## Module contract (for parallel agents)
+
+Edit ONLY your file (`src/collectors/{eventlog,files,sysinfo,boot}.rs` or `src/analysis.rs`).
+`Cargo.toml` already has every dependency; `src/lib.rs`, `collectors/mod.rs`, `ctx.rs`,
+`runner.rs`, `model.rs`, `target.rs`, `archive.rs`, `cli.rs`, `main.rs` are scaffold-owned.
+The crate is a library (`src/lib.rs`) plus a thin bin, so pub items never trigger dead-code.
+
+- **Register:** `pub fn collectors() -> Vec<Box<dyn Collector>>`. Split into several collectors
+  freely (e.g. live-only vs both modes, slow vs fast). Analysis: `pub fn run(ctx: &Ctx, manifest:
+  &Manifest) -> anyhow::Result<()>`, must always write `SUMMARY.txt` + `summary.json`.
+- **`runner::Collector`** (`Send + Sync`): `name() -> &'static str` (display name, log scope,
+  manifest key; unique), `applies(&Ctx) -> Applicability { Yes | Skip(String) }` (default Yes;
+  `Applicability::live_only(ctx)` gives `Skip("offline")`), `budget() -> Duration`, `slow() -> bool`
+  (default false; slow ones run in parallel threads), `run(&Ctx) -> anyhow::Result<CollectorReport
+  { notes, warnings }>` (`r.note(..)`, `r.warn(..)`; any warning ⇒ `[warn]`). Panics/errors ⇒
+  `[fail]`; over budget ⇒ `timeout` and the thread is abandoned. Check `ctx.is_cancelled()` in long loops.
+- **`ctx::Ctx`** (Clone, Send + Sync, derefs to `Settings`): `ctx.target` (`Target::{Live,
+  Offline{root}}`, `.windows_dir()`, `.system32()`, `.root()`, `.drive_letter()`, `.is_offline()`),
+  `ctx.detection` (reason, `error`, `other_candidates`, `winpe`), `ctx.days`, `ctx.since` (`cutoff:
+  jiff::Timestamp`, `xpath()` = `*[System[TimeCreated[timediff(@SystemTime) <= MS]]]`,
+  `time_condition()`, `window_ms()`, `contains(ts)`, `contains_system_time(st)`), `ctx.flags
+  {include_full_dump, include_security, deep}`, `ctx.staging`, `ctx.elevated`, `ctx.winpe`,
+  `ctx.hostname`, `ctx.host_windows_dir`/`host_system32` (the RUNNING OS: run tools from there).
+- **Outputs:** `ctx.path(rel)` → staging path, parents created, file attributed to the collector in
+  the manifest (that is how `files` per collector is computed: every path from `path()`/`dir(rel)`
+  of the collector's scoped Ctx; `dir()` attributes everything later found below it).
+  `ctx.write_json(rel, &T)`, `ctx.write_text(rel, &str)`. Rel paths use `/`, see `model.rs` consts.
+- **Commands:** `ctx.run_cmd(name, "bcdedit", &["/enum","all"], timeout) -> Result<CmdOutput {status:
+  Option<i32>, stdout, stderr, timed_out, duration}>` (`.success()`), `ctx.run_command(name, Command,
+  timeout)`, `ctx.run_cmd_to_file(rel, program, args, timeout)` (stdout, then `----- stderr -----`,
+  then a `[crashlogs] ...` line on timeout/non-zero exit). Bare names resolve via `ctx.tool(exe)` to
+  host System32. Process tree killed on timeout (job object). Output decoded by `ctx::decode_text`
+  (UTF-16 BOM/NULs → UTF-16LE, UTF-8, else OEM code page); reuse it for UTF-16 files (SrtTrail).
+- **PowerShell (live only, never offline):** `ctx.powershell_json(rel, script, timeout)`: runs via
+  `-EncodedCommand`, wraps as `ConvertTo-Json -Depth 4 -InputObject @(<script>)` ⇒ file is ALWAYS
+  a JSON array; add `| Select-Object -Property * -ExcludeProperty Cim*` for CIM objects. On bad
+  output writes `<rel>.error.txt` and returns Err.
+- **Copying:** `ctx.copy_capped(src, rel, CopyLimits::{UNLIMITED, head(n), tail(n)}) ->
+  Result<CopyResult>`; `ctx.copy_tree_capped(dir, rel, &TreeLimits::new().newest(10)
+  .max_file_bytes(512*MB, Oversize::Skip|KeepHead|KeepTail).max_depth(d).extensions(&["dmp"])
+  .filter(|p| ..)) -> Result<TreeCopyResult {copied, skipped, failed, bytes, source_missing}>`.
+  Files are opened with FILE_SHARE_READ|WRITE|DELETE + backup semantics (SeBackupPrivilege is enabled
+  when elevated); locked/denied files are logged and skipped. `ctx::open_shared(path)` for your own reads.
+- **Logging:** `ctx.log(msg)` → `collector.log` (`<time> [<scope>] msg`); `ctx.log_lines()`.
+- **Model (`model.rs`):** one `pub const` per archive file with a `/// contract:` line (writer +
+  format), `KeyEvent` (JSONL schema), `KEY_EVENT_FILTERS` / `is_key_event` /
+  `key_event_filters_for(channel)`, `evtx_file_name(channel)` (`/` → `%4`), `CIM_CLASSES` +
+  `cim_path(class)`, `FileInventoryEntry`, `ServiceEntry`, `InstalledProgram`, `RegistryValues`,
+  `Manifest`/`CollectorEntry`/`Status`. Changing a schema = tell the analysis agent.
+- **Testing non-elevated:** the manifest makes the exe require admin (launch fails with error 740).
+  Build a test exe without it: `$env:CRASHLOGS_NO_MANIFEST="1"; $env:CARGO_TARGET_DIR="<scratch>\t";
+  cargo build --release` (separate target dir so the real build keeps its manifest), then run
+  `<scratch>\t\release\crashlogs.exe --no-open --no-pause --out <dir>` and `... unpack <file> <dir>`.
+  The bin target has `test = false` for the same reason; put unit tests in your module.
+- **Deviations from the plan above:** `system/bcdedit.txt` dropped (boot.rs writes
+  `boot/bcdedit_enum_all.txt`); offline/WinPE staging lives next to the output (WinPE `%TEMP%` is a
+  small RAM disk); WinPE with no offline install found ⇒ `Target::Live` + `detection.error`;
+  offline archive name uses `offline-<drive>` instead of the host name.

@@ -1,0 +1,1339 @@
+//! `Ctx`: everything a collector needs (target, options, staging dir, log) plus the shared
+//! helpers for running commands, copying files and writing outputs.
+//!
+//! A `Ctx` is cheap to clone (an `Arc` plus a scope name). The runner hands every collector a
+//! copy scoped to the collector's name: log lines are tagged with it and every path obtained
+//! through [`Ctx::path`] / [`Ctx::dir`] (and therefore every helper below) is attributed to
+//! it in the manifest.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::ops::Deref;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use jiff::{SignedDuration, Timestamp, Unit};
+use serde::Serialize;
+
+use crate::model::{COLLECTOR_LOG, FileEntry};
+use crate::target::{Detection, Target};
+
+/// Command-line switches that change what is collected.
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct Flags {
+    pub include_full_dump: bool,
+    pub include_security: bool,
+    pub deep: bool,
+}
+
+/// Read-only run settings, reachable from a `Ctx` through `Deref` (`ctx.target`, `ctx.days`, ...).
+#[derive(Debug, Clone)]
+pub struct Settings {
+    pub target: Target,
+    pub detection: Detection,
+    /// `--days`.
+    pub days: u32,
+    /// Time window derived from `days`.
+    pub since: Since,
+    pub flags: Flags,
+    /// Root of the staging dir (= archive root).
+    pub staging: PathBuf,
+    /// Running elevated (admin). WinPE always is.
+    pub elevated: bool,
+    /// Running inside WinPE/WinRE.
+    pub winpe: bool,
+    /// Computer name of the machine running the tool.
+    pub hostname: String,
+    /// Windows / System32 of the *running* OS: run tools from here, read data from `target`.
+    pub host_windows_dir: PathBuf,
+    pub host_system32: PathBuf,
+}
+
+struct Inner {
+    settings: Settings,
+    log_file: Mutex<Option<File>>,
+    log_lines: Mutex<Vec<String>>,
+    /// scope → archive-relative paths handed out by `path()` (files) / `dir()` (ending in `/`).
+    outputs: Mutex<BTreeMap<String, BTreeSet<String>>>,
+    cancelled: AtomicBool,
+}
+
+/// Shared context handed to every collector. `Send + Sync + Clone`.
+#[derive(Clone)]
+pub struct Ctx {
+    inner: Arc<Inner>,
+    scope: &'static str,
+}
+
+// Collectors share a Ctx across threads: keep it Send + Sync (compile-time check).
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Ctx>();
+};
+
+impl Deref for Ctx {
+    type Target = Settings;
+    fn deref(&self) -> &Settings {
+        &self.inner.settings
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Ctx {
+    /// Creates the staging dir and opens `collector.log` in it.
+    pub fn new(settings: Settings) -> Result<Ctx> {
+        fs::create_dir_all(&settings.staging)
+            .with_context(|| format!("creating staging dir {}", settings.staging.display()))?;
+        let log_path = settings.staging.join(COLLECTOR_LOG);
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .with_context(|| format!("creating {}", log_path.display()))?;
+        Ok(Ctx {
+            inner: Arc::new(Inner {
+                settings,
+                log_file: Mutex::new(Some(file)),
+                log_lines: Mutex::new(Vec::new()),
+                outputs: Mutex::new(BTreeMap::new()),
+                cancelled: AtomicBool::new(false),
+            }),
+            scope: "main",
+        })
+    }
+
+    /// A copy of this context whose logs and outputs are attributed to `scope`.
+    pub fn scoped(&self, scope: &'static str) -> Ctx {
+        Ctx {
+            inner: Arc::clone(&self.inner),
+            scope,
+        }
+    }
+
+    pub fn scope(&self) -> &'static str {
+        self.scope
+    }
+
+    // ---- log ------------------------------------------------------------------------------
+
+    /// Append `<time> [<scope>] <msg>` to collector.log (and the in-memory copy).
+    pub fn log(&self, msg: impl AsRef<str>) {
+        let line = format!("{} [{}] {}", now_rfc3339(), self.scope, msg.as_ref());
+        if let Some(f) = lock(&self.inner.log_file).as_mut() {
+            let _ = writeln!(f, "{line}");
+        }
+        lock(&self.inner.log_lines).push(line);
+    }
+
+    /// All log lines so far (every scope).
+    pub fn log_lines(&self) -> Vec<String> {
+        lock(&self.inner.log_lines).clone()
+    }
+
+    /// Flush and close collector.log; later `log()` calls only go to memory.
+    pub fn close_log(&self) {
+        if let Some(mut f) = lock(&self.inner.log_file).take() {
+            let _ = f.flush();
+        }
+    }
+
+    // ---- cancellation -----------------------------------------------------------------------
+
+    /// True once the run has moved on to archiving: abandon work. `run_cmd` refuses to start
+    /// and kills running commands; long loops in collectors should check this too.
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.cancelled.load(Ordering::Relaxed)
+    }
+
+    /// Called by main before archiving.
+    pub fn cancel(&self) {
+        self.inner.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    // ---- staging paths ------------------------------------------------------------------------
+
+    /// Staging path for an archive-relative path like `events/raw/System.evtx`; creates the
+    /// parent dirs and records the file as an output of this scope. `/` or `\` separators;
+    /// `..`, absolute paths and characters invalid in file names are rejected/replaced.
+    pub fn path(&self, rel: &str) -> Result<PathBuf> {
+        let rel = normalize_rel(rel)?;
+        let p = self.staging.join(rel.replace('/', "\\"));
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        }
+        self.record_output(rel);
+        Ok(p)
+    }
+
+    /// Like [`Ctx::path`] for a directory: creates it; every file later found below it is
+    /// attributed to this scope (for tools that write into a directory themselves).
+    pub fn dir(&self, rel: &str) -> Result<PathBuf> {
+        let rel = normalize_rel(rel)?;
+        let p = self.staging.join(rel.replace('/', "\\"));
+        fs::create_dir_all(&p).with_context(|| format!("creating {}", p.display()))?;
+        self.record_output(format!("{rel}/"));
+        Ok(p)
+    }
+
+    fn record_output(&self, rel: String) {
+        lock(&self.inner.outputs)
+            .entry(self.scope.to_string())
+            .or_default()
+            .insert(rel);
+    }
+
+    /// Files (with sizes) attributed to `scope` that exist in staging right now.
+    pub fn files_of(&self, scope: &str) -> Vec<FileEntry> {
+        let recorded: Vec<String> = lock(&self.inner.outputs)
+            .get(scope)
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default();
+        let mut files = BTreeMap::new();
+        for rel in recorded {
+            let abs = self
+                .staging
+                .join(rel.trim_end_matches('/').replace('/', "\\"));
+            if rel.ends_with('/') {
+                for (r, bytes) in walk_files(&abs) {
+                    let joined = format!("{}/{}", rel.trim_end_matches('/'), r);
+                    files.insert(joined, bytes);
+                }
+            } else if let Ok(m) = fs::metadata(&abs)
+                && m.is_file()
+            {
+                files.insert(rel, m.len());
+            }
+        }
+        files
+            .into_iter()
+            .map(|(path, bytes)| FileEntry { path, bytes })
+            .collect()
+    }
+
+    // ---- writing outputs ------------------------------------------------------------------------
+
+    /// Write `value` as pretty JSON (UTF-8, no BOM) to `rel`.
+    pub fn write_json(&self, rel: &str, value: &impl Serialize) -> Result<PathBuf> {
+        let p = self.path(rel)?;
+        let bytes = serde_json::to_vec_pretty(value).context("serializing JSON")?;
+        fs::write(&p, bytes).with_context(|| format!("writing {}", p.display()))?;
+        Ok(p)
+    }
+
+    /// Write UTF-8 text (no BOM) to `rel`.
+    pub fn write_text(&self, rel: &str, text: &str) -> Result<PathBuf> {
+        let p = self.path(rel)?;
+        fs::write(&p, text).with_context(|| format!("writing {}", p.display()))?;
+        Ok(p)
+    }
+
+    // ---- commands ------------------------------------------------------------------------------
+
+    /// Resolve a bare tool name (`bcdedit`, `reagentc.exe`) to the running OS's System32,
+    /// falling back to a PATH search. Paths are returned unchanged.
+    pub fn tool(&self, exe: &str) -> PathBuf {
+        let p = Path::new(exe);
+        if p.components().count() > 1 {
+            return p.to_path_buf();
+        }
+        let with_ext = if p.extension().is_some() {
+            exe.to_string()
+        } else {
+            format!("{exe}.exe")
+        };
+        let cand = self.host_system32.join(&with_ext);
+        if cand.is_file() {
+            cand
+        } else {
+            PathBuf::from(exe)
+        }
+    }
+
+    /// Run `program args...` (bare names resolved with [`Ctx::tool`]), capturing output,
+    /// killing the process tree after `timeout`. `Err` only if it could not be started;
+    /// a non-zero exit or timeout is reported in [`CmdOutput`].
+    pub fn run_cmd<S: AsRef<OsStr>>(
+        &self,
+        name: &str,
+        program: &str,
+        args: &[S],
+        timeout: Duration,
+    ) -> Result<CmdOutput> {
+        let mut cmd = Command::new(self.tool(program));
+        cmd.args(args);
+        self.run_command(name, cmd, timeout)
+    }
+
+    /// [`Ctx::run_cmd`] for a prepared `Command` (e.g. one using `raw_arg` or `current_dir`).
+    /// stdin is set to null and stdout/stderr to pipes here.
+    pub fn run_command(
+        &self,
+        name: &str,
+        mut cmd: Command,
+        timeout: Duration,
+    ) -> Result<CmdOutput> {
+        if self.is_cancelled() {
+            bail!("{name}: not started, run is shutting down");
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        self.log(format!(
+            "run {name}: {cmd:?} (timeout {}s)",
+            timeout.as_secs()
+        ));
+        let start = Instant::now();
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("{name}: failed to start {:?}", cmd.get_program()))?;
+        let job = Job::for_child(&child);
+        let out = PipeReader::spawn(child.stdout.take());
+        let err = PipeReader::spawn(child.stderr.take());
+
+        let mut timed_out = false;
+        let mut poll = Duration::from_millis(5);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st.code(),
+                Ok(None) => {}
+                Err(e) => {
+                    self.log(format!("{name}: wait failed: {e}"));
+                    kill_tree(job.as_ref(), &mut child);
+                    break None;
+                }
+            }
+            if start.elapsed() >= timeout || self.is_cancelled() {
+                timed_out = true;
+                kill_tree(job.as_ref(), &mut child);
+                break wait_briefly(&mut child, Duration::from_secs(5));
+            }
+            thread::sleep(poll);
+            poll = (poll * 2).min(Duration::from_millis(100));
+        };
+
+        // The pipes close when the last process holding them exits; don't wait forever for a
+        // stray grandchild (the job kills it when dropped).
+        let grace = Instant::now() + Duration::from_secs(if timed_out { 2 } else { 5 });
+        while !(out.is_done() && err.is_done()) && Instant::now() < grace {
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(job);
+        let output = CmdOutput {
+            status,
+            stdout: decode_text(&out.take()),
+            stderr: decode_text(&err.take()),
+            timed_out,
+            duration: start.elapsed(),
+        };
+        self.log(format!(
+            "{name}: exit {:?}{} after {:.1}s, {} bytes stdout, {} bytes stderr",
+            output.status,
+            if timed_out {
+                " (TIMED OUT, killed)"
+            } else {
+                ""
+            },
+            output.duration.as_secs_f64(),
+            output.stdout.len(),
+            output.stderr.len()
+        ));
+        Ok(output)
+    }
+
+    /// Run a command and write its stdout to `rel` (UTF-8). If stderr is non-empty it is
+    /// appended after a `----- stderr -----` line; a timeout or non-zero exit adds a final
+    /// `[crashlogs] ...` line. The file is written even on timeout (partial output).
+    pub fn run_cmd_to_file<S: AsRef<OsStr>>(
+        &self,
+        rel: &str,
+        program: &str,
+        args: &[S],
+        timeout: Duration,
+    ) -> Result<CmdOutput> {
+        let out = self.run_cmd(rel, program, args, timeout)?;
+        self.write_text(rel, &out.to_file_text(timeout))?;
+        Ok(out)
+    }
+
+    /// Run a PowerShell script and store its result as JSON at `rel`. The script's output
+    /// objects are wrapped as `ConvertTo-Json -Depth 4 -InputObject @(<script>)`, so the
+    /// file is ALWAYS a JSON array (UTF-8). For CIM objects add
+    /// `| Select-Object -Property * -ExcludeProperty Cim*` to avoid bloat.
+    /// Not for offline mode (PowerShell may be absent in WinPE). Errors if PowerShell is
+    /// missing, times out, or the output is not JSON (raw output then goes to `<rel>.error.txt`).
+    pub fn powershell_json(&self, rel: &str, script: &str, timeout: Duration) -> Result<CmdOutput> {
+        let ps = self
+            .host_system32
+            .join(r"WindowsPowerShell\v1.0\powershell.exe");
+        if !ps.is_file() {
+            bail!("PowerShell not available ({} missing)", ps.display());
+        }
+        let wrapped = format!(
+            "$ErrorActionPreference='Continue'; $ProgressPreference='SilentlyContinue'; \
+             [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false; \
+             ConvertTo-Json -Depth 4 -InputObject @(& {{\n{script}\n}})"
+        );
+        // -EncodedCommand (base64 of UTF-16LE) sidesteps all command-line quoting problems.
+        let encoded = base64(
+            &wrapped
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<u8>>(),
+        );
+        let mut cmd = Command::new(&ps);
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-OutputFormat",
+            "Text",
+            "-EncodedCommand",
+            &encoded,
+        ]);
+        let out = self.run_command(rel, cmd, timeout)?;
+        let json = out.stdout.trim();
+        let parsed_ok = !json.is_empty() && serde_json::from_str::<serde_json::Value>(json).is_ok();
+        if parsed_ok && !out.timed_out {
+            self.write_text(rel, json)?;
+            return Ok(out);
+        }
+        if json.is_empty() && out.status == Some(0) {
+            self.write_text(rel, "[]")?;
+            return Ok(out);
+        }
+        let err_rel = format!("{rel}.error.txt");
+        let _ = self.write_text(&err_rel, &out.to_file_text(timeout));
+        let first_err = out
+            .stderr
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim();
+        Err(anyhow!(
+            "powershell for {rel} failed (exit {:?}{}): {first_err}",
+            out.status,
+            if out.timed_out { ", timed out" } else { "" }
+        ))
+    }
+
+    // ---- copying ---------------------------------------------------------------------------------
+
+    /// Copy one file into staging, keeping at most `limits.max_file_bytes` (the head, or the
+    /// tail if `limits.tail`). Opens with full sharing + backup semantics so files in use
+    /// can be read; keeps the source mtime. Errors are logged and returned.
+    pub fn copy_capped(&self, src: &Path, rel_dst: &str, limits: CopyLimits) -> Result<CopyResult> {
+        let res = self.copy_capped_inner(src, rel_dst, limits);
+        match &res {
+            Ok(r) if r.truncated => self.log(format!(
+                "copied {} -> {rel_dst} (truncated {} of {} bytes, {})",
+                src.display(),
+                r.copied_bytes,
+                r.source_bytes,
+                if limits.tail { "tail" } else { "head" }
+            )),
+            Ok(r) => self.log(format!(
+                "copied {} -> {rel_dst} ({} bytes)",
+                src.display(),
+                r.copied_bytes
+            )),
+            Err(e) => self.log(format!("copy {} failed: {e:#}", src.display())),
+        }
+        res
+    }
+
+    fn copy_capped_inner(
+        &self,
+        src: &Path,
+        rel_dst: &str,
+        limits: CopyLimits,
+    ) -> Result<CopyResult> {
+        let mut f = open_shared(src).with_context(|| format!("opening {}", src.display()))?;
+        let meta = f
+            .metadata()
+            .with_context(|| format!("stat {}", src.display()))?;
+        if !meta.is_file() {
+            bail!("{} is not a file", src.display());
+        }
+        let len = meta.len();
+        let modified = meta.modified().ok();
+        let (offset, take) = if len <= limits.max_file_bytes {
+            (0, len)
+        } else if limits.tail {
+            // Even offset so UTF-16 text stays decodable.
+            let off = (len - limits.max_file_bytes).next_multiple_of(2);
+            (off, len - off)
+        } else {
+            (0, limits.max_file_bytes)
+        };
+        if offset > 0 {
+            f.seek(SeekFrom::Start(offset))?;
+        }
+        let dst = self.path(rel_dst)?;
+        let result = (|| -> Result<u64> {
+            let mut w = BufWriter::with_capacity(1 << 20, File::create(&dst)?);
+            let n = io::copy(&mut (&mut f).take(take), &mut w)?;
+            let file = w.into_inner().map_err(|e| e.into_error())?;
+            if let Some(m) = modified {
+                let _ = file.set_modified(m);
+            }
+            Ok(n)
+        })();
+        match result {
+            Ok(n) => Ok(CopyResult {
+                dst,
+                rel: normalize_rel(rel_dst)?,
+                source_bytes: len,
+                copied_bytes: n,
+                truncated: take < len,
+                modified,
+            }),
+            Err(e) => {
+                let _ = fs::remove_file(&dst);
+                Err(e.context(format!("copying {}", src.display())))
+            }
+        }
+    }
+
+    /// Copy a directory tree into staging under `rel_dst`, applying `limits`. Locked,
+    /// denied or unreadable entries are logged and listed in `failed`; the copy goes on.
+    /// A missing `src_dir` is not an error (`source_missing` is set).
+    pub fn copy_tree_capped(
+        &self,
+        src_dir: &Path,
+        rel_dst: &str,
+        limits: &TreeLimits,
+    ) -> Result<TreeCopyResult> {
+        let mut res = TreeCopyResult::default();
+        if !src_dir.is_dir() {
+            self.log(format!("copy tree: {} not found", src_dir.display()));
+            res.source_missing = true;
+            return Ok(res);
+        }
+        let rel_dst = normalize_rel(rel_dst)?;
+        let mut walk = walkdir::WalkDir::new(src_dir);
+        if let Some(d) = limits.max_depth {
+            walk = walk.max_depth(d);
+        }
+        // (abs, relative with '/', len, mtime)
+        let mut found: Vec<(PathBuf, String, u64, SystemTime)> = Vec::new();
+        for entry in walk {
+            if self.is_cancelled() {
+                break;
+            }
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    let p = e
+                        .path()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| src_dir.to_path_buf());
+                    self.log(format!("copy tree: cannot read {}: {e}", p.display()));
+                    res.failed.push((p, e.to_string()));
+                    continue;
+                }
+            };
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path().to_path_buf();
+            if let Some(filter) = &limits.filter
+                && !filter(&path)
+            {
+                continue;
+            }
+            let (len, mtime) = match entry.metadata() {
+                Ok(m) => (m.len(), m.modified().unwrap_or(SystemTime::UNIX_EPOCH)),
+                Err(e) => {
+                    res.failed.push((path, e.to_string()));
+                    continue;
+                }
+            };
+            let rel = entry.relative_path().to_string_lossy().replace('\\', "/");
+            found.push((path, rel, len, mtime));
+        }
+        found.sort_by_key(|a| std::cmp::Reverse(a.3));
+        if let Some(n) = limits.newest_n
+            && found.len() > n
+        {
+            for (p, ..) in found.drain(n..) {
+                res.skipped.push((p, format!("not among the newest {n}")));
+            }
+        }
+        let cap = if limits.max_file_bytes == 0 {
+            u64::MAX
+        } else {
+            limits.max_file_bytes
+        };
+        for (path, rel, len, _) in found {
+            if self.is_cancelled() {
+                res.skipped.push((path, "run is shutting down".into()));
+                continue;
+            }
+            let copy_limits = if len <= cap {
+                CopyLimits::UNLIMITED
+            } else {
+                match limits.oversize {
+                    Oversize::Skip => {
+                        let why = format!("{len} bytes > cap {}", limits.max_file_bytes);
+                        self.log(format!("copy tree: skipped {}: {why}", path.display()));
+                        res.skipped.push((path, why));
+                        continue;
+                    }
+                    Oversize::KeepHead => CopyLimits::head(limits.max_file_bytes),
+                    Oversize::KeepTail => CopyLimits::tail(limits.max_file_bytes),
+                }
+            };
+            match self.copy_capped(&path, &format!("{rel_dst}/{rel}"), copy_limits) {
+                Ok(c) => {
+                    res.bytes += c.copied_bytes;
+                    res.copied.push(c);
+                }
+                Err(e) => res.failed.push((path, format!("{e:#}"))),
+            }
+        }
+        Ok(res)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Types used by the helpers
+// ---------------------------------------------------------------------------------------------
+
+/// Result of a command. `stdout`/`stderr` are decoded with [`decode_text`].
+#[derive(Debug, Clone)]
+pub struct CmdOutput {
+    /// Exit code; `None` if killed or unknown.
+    pub status: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+    pub duration: Duration,
+}
+
+impl CmdOutput {
+    /// Exit code 0 and no timeout.
+    pub fn success(&self) -> bool {
+        !self.timed_out && self.status == Some(0)
+    }
+
+    /// The text `run_cmd_to_file` writes.
+    pub fn to_file_text(&self, timeout: Duration) -> String {
+        let mut text = self.stdout.clone();
+        if !self.stderr.trim().is_empty() {
+            text.push_str("\n\n----- stderr -----\n");
+            text.push_str(&self.stderr);
+        }
+        if self.timed_out {
+            text.push_str(&format!(
+                "\n\n[crashlogs] timed out after {}s and was killed; output above is partial\n",
+                timeout.as_secs()
+            ));
+        } else if self.status != Some(0) {
+            text.push_str(&format!("\n\n[crashlogs] exit code {:?}\n", self.status));
+        }
+        text
+    }
+}
+
+/// Size cap for [`Ctx::copy_capped`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyLimits {
+    pub max_file_bytes: u64,
+    /// Keep the last `max_file_bytes` instead of the first (for logs that grow at the end).
+    pub tail: bool,
+}
+
+impl CopyLimits {
+    pub const UNLIMITED: CopyLimits = CopyLimits {
+        max_file_bytes: u64::MAX,
+        tail: false,
+    };
+    pub const fn head(max_file_bytes: u64) -> Self {
+        CopyLimits {
+            max_file_bytes,
+            tail: false,
+        }
+    }
+    pub const fn tail(max_file_bytes: u64) -> Self {
+        CopyLimits {
+            max_file_bytes,
+            tail: true,
+        }
+    }
+}
+
+pub const MB: u64 = 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct CopyResult {
+    pub dst: PathBuf,
+    /// Archive-relative destination.
+    pub rel: String,
+    pub source_bytes: u64,
+    pub copied_bytes: u64,
+    pub truncated: bool,
+    pub modified: Option<SystemTime>,
+}
+
+/// What to do with files above `TreeLimits::max_file_bytes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Oversize {
+    /// Don't copy (for dumps: a truncated dump is useless).
+    #[default]
+    Skip,
+    KeepHead,
+    KeepTail,
+}
+
+/// Limits for [`Ctx::copy_tree_capped`]. `TreeLimits::default()` copies everything.
+#[derive(Default)]
+pub struct TreeLimits {
+    /// Keep only the newest N files (by mtime) of the whole tree, after filtering.
+    pub newest_n: Option<usize>,
+    /// Per-file cap; files above it are handled per `oversize`. 0 means "no cap".
+    pub max_file_bytes: u64,
+    pub oversize: Oversize,
+    /// Walk depth (1 = only files directly in `src_dir`).
+    pub max_depth: Option<usize>,
+    /// Only files for which this returns true are considered (gets the absolute path).
+    #[allow(clippy::type_complexity)]
+    pub filter: Option<Box<dyn Fn(&Path) -> bool + Send + Sync>>,
+}
+
+impl TreeLimits {
+    /// Same as `default()`: no limits.
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn newest(mut self, n: usize) -> Self {
+        self.newest_n = Some(n);
+        self
+    }
+    pub fn max_file_bytes(mut self, bytes: u64, oversize: Oversize) -> Self {
+        self.max_file_bytes = bytes;
+        self.oversize = oversize;
+        self
+    }
+    pub fn max_depth(mut self, depth: usize) -> Self {
+        self.max_depth = Some(depth);
+        self
+    }
+    pub fn filter(mut self, f: impl Fn(&Path) -> bool + Send + Sync + 'static) -> Self {
+        self.filter = Some(Box::new(f));
+        self
+    }
+    /// Filter on lower-cased file extensions, e.g. `&["dmp", "wer"]`.
+    pub fn extensions(self, exts: &'static [&'static str]) -> Self {
+        self.filter(move |p| {
+            p.extension()
+                .and_then(OsStr::to_str)
+                .is_some_and(|e| exts.iter().any(|x| x.eq_ignore_ascii_case(e)))
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct TreeCopyResult {
+    pub copied: Vec<CopyResult>,
+    /// Not copied on purpose (cap, newest_n), with the reason.
+    pub skipped: Vec<(PathBuf, String)>,
+    /// Could not be read (locked, access denied, ...), with the error.
+    pub failed: Vec<(PathBuf, String)>,
+    pub bytes: u64,
+    pub source_missing: bool,
+}
+
+/// The `--days` window.
+#[derive(Debug, Clone, Copy)]
+pub struct Since {
+    pub days: u32,
+    /// now - days.
+    pub cutoff: Timestamp,
+}
+
+impl Since {
+    pub fn new(days: u32) -> Since {
+        let now = Timestamp::now();
+        let cutoff = now
+            .checked_sub(SignedDuration::from_hours(i64::from(days) * 24))
+            .unwrap_or(Timestamp::UNIX_EPOCH);
+        Since { days, cutoff }
+    }
+
+    /// Window length in milliseconds (for `timediff`).
+    pub fn window_ms(&self) -> u64 {
+        u64::from(self.days) * 86_400_000
+    }
+
+    /// `TimeCreated[timediff(@SystemTime) <= MS]`, to combine with other System conditions.
+    pub fn time_condition(&self) -> String {
+        format!("TimeCreated[timediff(@SystemTime) <= {}]", self.window_ms())
+    }
+
+    /// Complete XPath query: `*[System[TimeCreated[timediff(@SystemTime) <= MS]]]`.
+    pub fn xpath(&self) -> String {
+        format!("*[System[{}]]", self.time_condition())
+    }
+
+    pub fn contains(&self, t: Timestamp) -> bool {
+        t >= self.cutoff
+    }
+
+    pub fn contains_system_time(&self, t: SystemTime) -> bool {
+        Timestamp::try_from(t).is_ok_and(|t| self.contains(t))
+    }
+
+    pub fn cutoff_system_time(&self) -> SystemTime {
+        SystemTime::try_from(self.cutoff).unwrap_or(SystemTime::UNIX_EPOCH)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Free helpers
+// ---------------------------------------------------------------------------------------------
+
+/// Current time as RFC3339 UTC with millisecond precision.
+pub fn now_rfc3339() -> String {
+    let now = Timestamp::now();
+    now.round(Unit::Millisecond).unwrap_or(now).to_string()
+}
+
+/// A `SystemTime` (file times) as RFC3339 UTC, seconds precision; "" if out of range.
+pub fn rfc3339(t: SystemTime) -> String {
+    Timestamp::try_from(t)
+        .map(|ts| ts.round(Unit::Second).unwrap_or(ts).to_string())
+        .unwrap_or_default()
+}
+
+/// Open a file for reading with FILE_SHARE_READ|WRITE|DELETE and FILE_FLAG_BACKUP_SEMANTICS
+/// (lets an elevated process with SeBackupPrivilege read files its ACL would deny).
+pub fn open_shared(path: &Path) -> io::Result<File> {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    OpenOptions::new()
+        .read(true)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(path)
+}
+
+/// Decode command output or a text file: UTF-16LE (BOM or NUL-heavy), UTF-8 (BOM stripped),
+/// else the OEM code page (what console tools write when redirected).
+pub fn decode_text(b: &[u8]) -> String {
+    if let Some(rest) = b.strip_prefix(&[0xFF, 0xFE]) {
+        return utf16le(rest);
+    }
+    if let Some(rest) = b.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(rest).into_owned();
+    }
+    if looks_utf16le(b) {
+        return utf16le(b);
+    }
+    match std::str::from_utf8(b) {
+        Ok(s) => s.to_string(),
+        Err(_) => oem_to_string(b),
+    }
+}
+
+fn looks_utf16le(b: &[u8]) -> bool {
+    if b.len() < 2 {
+        return false;
+    }
+    let pairs = b.len() / 2;
+    let odd_nuls = b.iter().skip(1).step_by(2).filter(|&&c| c == 0).count();
+    odd_nuls * 10 >= pairs * 3
+}
+
+fn utf16le(b: &[u8]) -> String {
+    let units: Vec<u16> = b
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+fn oem_to_string(b: &[u8]) -> String {
+    use windows::Win32::Globalization::{
+        GetOEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar,
+    };
+    if b.is_empty() || b.len() > i32::MAX as usize / 2 {
+        return String::from_utf8_lossy(b).into_owned();
+    }
+    // SAFETY: slices are valid for their lengths; the first call only measures.
+    unsafe {
+        let cp = GetOEMCP();
+        let n = MultiByteToWideChar(cp, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), b, None);
+        if n <= 0 {
+            return String::from_utf8_lossy(b).into_owned();
+        }
+        let mut buf = vec![0u16; n as usize];
+        let n = MultiByteToWideChar(cp, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), b, Some(&mut buf));
+        if n <= 0 {
+            return String::from_utf8_lossy(b).into_owned();
+        }
+        String::from_utf16_lossy(&buf[..n as usize])
+    }
+}
+
+/// `a\b/c` → `a/b/c`; rejects empty, absolute and `..`; replaces `<>:"|?*` and control chars.
+fn normalize_rel(rel: &str) -> Result<String> {
+    let mut parts = Vec::new();
+    for part in rel.split(['/', '\\']) {
+        match part {
+            "" | "." => continue,
+            ".." => bail!("invalid staging path {rel:?}: '..' not allowed"),
+            p => parts.push(
+                p.chars()
+                    .map(|c| {
+                        if c.is_control() || "<>:\"|?*".contains(c) {
+                            '_'
+                        } else {
+                            c
+                        }
+                    })
+                    .collect::<String>(),
+            ),
+        }
+    }
+    if parts.is_empty() || rel.starts_with(['/', '\\']) || rel.get(1..2) == Some(":") {
+        bail!("invalid staging path {rel:?}: must be relative");
+    }
+    Ok(parts.join("/"))
+}
+
+/// All files below `dir` as (relative path with `/`, size).
+pub(crate) fn walk_files(dir: &Path) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    for e in walkdir::WalkDir::new(dir).into_iter().flatten() {
+        if e.file_type().is_file() {
+            let len = e.metadata().map(|m| m.len()).unwrap_or(0);
+            out.push((e.relative_path().to_string_lossy().replace('\\', "/"), len));
+        }
+    }
+    out
+}
+
+fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                s.push(T[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                s.push('=');
+            }
+        }
+    }
+    s
+}
+
+/// Is this process elevated (admin token)?
+pub fn is_elevated() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    // SAFETY: out-pointers reference live locals of the right size; handle closed below.
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elev = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elev as *mut TOKEN_ELEVATION as *mut core::ffi::c_void),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elev.TokenIsElevated != 0
+    }
+}
+
+/// Enable a privilege (e.g. `SeBackupPrivilege`) in this process's token.
+pub fn enable_privilege(name: &str) -> Result<()> {
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_NOT_ALL_ASSIGNED, GetLastError, HANDLE, LUID,
+    };
+    use windows::Win32::Security::{
+        AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows::core::{HSTRING, PCWSTR};
+    // SAFETY: out-pointers reference live locals; handle closed below.
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )?;
+        let result = (|| -> Result<()> {
+            let mut luid = LUID::default();
+            LookupPrivilegeValueW(PCWSTR::null(), &HSTRING::from(name), &mut luid)?;
+            let tp = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [LUID_AND_ATTRIBUTES {
+                    Luid: luid,
+                    Attributes: SE_PRIVILEGE_ENABLED,
+                }],
+            };
+            AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None)?;
+            if GetLastError() == ERROR_NOT_ALL_ASSIGNED {
+                bail!("{name} is not held by this token");
+            }
+            Ok(())
+        })();
+        let _ = CloseHandle(token);
+        result
+    }
+}
+
+/// Job object that kills the whole process tree when terminated or dropped.
+struct Job(windows::Win32::Foundation::HANDLE);
+
+// SAFETY: a job handle can be used from any thread.
+unsafe impl Send for Job {}
+
+impl Job {
+    /// Best effort: `None` if job objects are unavailable (the child is then killed alone).
+    fn for_child(child: &Child) -> Option<Job> {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+        use windows::core::PCWSTR;
+        // SAFETY: the info struct outlives the call; the child handle is valid while `child` lives.
+        unsafe {
+            let job = Job(CreateJobObjectW(None, PCWSTR::null()).ok()?);
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(
+                job.0,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const core::ffi::c_void,
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+            .ok()?;
+            AssignProcessToJobObject(job.0, HANDLE(child.as_raw_handle())).ok()?;
+            Some(job)
+        }
+    }
+
+    fn terminate(&self) {
+        // SAFETY: valid job handle.
+        unsafe {
+            let _ = windows::Win32::System::JobObjects::TerminateJobObject(self.0, 1);
+        }
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        // SAFETY: we own the handle. KILL_ON_JOB_CLOSE ends any leftover grandchildren.
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+fn kill_tree(job: Option<&Job>, child: &mut Child) {
+    if let Some(j) = job {
+        j.terminate();
+    }
+    let _ = child.kill();
+}
+
+fn wait_briefly(child: &mut Child, max: Duration) -> Option<i32> {
+    let end = Instant::now() + max;
+    while Instant::now() < end {
+        if let Ok(Some(st)) = child.try_wait() {
+            return st.code();
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    None
+}
+
+/// Drains a pipe on its own thread so a full pipe never blocks the child.
+struct PipeReader {
+    buf: Arc<Mutex<Vec<u8>>>,
+    done: Arc<AtomicBool>,
+}
+
+/// Output beyond this is drained but dropped.
+const MAX_CAPTURE: usize = 256 * 1024 * 1024;
+
+impl PipeReader {
+    fn spawn<R: Read + Send + 'static>(reader: Option<R>) -> PipeReader {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let done = Arc::new(AtomicBool::new(false));
+        let Some(mut reader) = reader else {
+            done.store(true, Ordering::Release);
+            return PipeReader { buf, done };
+        };
+        let (b, d) = (Arc::clone(&buf), Arc::clone(&done));
+        let spawned = thread::Builder::new()
+            .name("pipe-reader".into())
+            .spawn(move || {
+                let mut chunk = [0u8; 16 * 1024];
+                loop {
+                    match reader.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let mut g = lock(&b);
+                            if g.len() < MAX_CAPTURE {
+                                g.extend_from_slice(&chunk[..n]);
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                d.store(true, Ordering::Release);
+            });
+        if spawned.is_err() {
+            done.store(true, Ordering::Release);
+        }
+        PipeReader { buf, done }
+    }
+
+    fn is_done(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+
+    fn take(&self) -> Vec<u8> {
+        std::mem::take(&mut *lock(&self.buf))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::target::Target;
+
+    pub(crate) fn test_ctx(name: &str) -> Ctx {
+        let staging = std::env::temp_dir().join(format!(
+            "crashlogs-test-{name}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        Ctx::new(Settings {
+            target: Target::Live,
+            detection: Detection {
+                target: Target::Live,
+                reason: "test".into(),
+                other_candidates: vec![],
+                winpe: false,
+                error: None,
+            },
+            days: 30,
+            since: Since::new(30),
+            flags: Flags::default(),
+            staging,
+            elevated: false,
+            winpe: false,
+            hostname: "TEST".into(),
+            host_windows_dir: crate::target::host_windows_dir(),
+            host_system32: crate::target::host_system32(),
+        })
+        .expect("ctx")
+    }
+
+    #[test]
+    fn decode_variants() {
+        assert_eq!(decode_text(b"hello"), "hello");
+        assert_eq!(decode_text(&[0xEF, 0xBB, 0xBF, b'h', b'i']), "hi");
+        assert_eq!(decode_text(&[0xFF, 0xFE, b'h', 0, b'i', 0]), "hi");
+        assert_eq!(decode_text(&[b'h', 0, b'i', 0]), "hi");
+        // 0x81 is invalid UTF-8; OEM decoding must not panic and must keep the ASCII.
+        assert!(decode_text(&[b'a', 0x81, b'b']).starts_with('a'));
+    }
+
+    #[test]
+    fn rel_paths() {
+        assert_eq!(normalize_rel(r"a\b/c.txt").unwrap(), "a/b/c.txt");
+        assert_eq!(
+            normalize_rel("cim/Win32:X?.json").unwrap(),
+            "cim/Win32_X_.json"
+        );
+        assert!(normalize_rel("../x").is_err());
+        assert!(normalize_rel("/x").is_err());
+        assert!(normalize_rel("C:/x").is_err());
+        assert!(normalize_rel("").is_err());
+    }
+
+    #[test]
+    fn base64_known() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn since_xpath() {
+        let s = Since::new(30);
+        assert_eq!(
+            s.xpath(),
+            "*[System[TimeCreated[timediff(@SystemTime) <= 2592000000]]]"
+        );
+        assert!(s.contains(Timestamp::now()));
+    }
+
+    #[test]
+    fn run_cmd_and_timeout() {
+        let ctx = test_ctx("cmd").scoped("t");
+        let out = ctx
+            .run_cmd(
+                "echo",
+                "cmd",
+                &["/c", "echo hello"],
+                Duration::from_secs(20),
+            )
+            .unwrap();
+        assert!(out.success(), "{out:?}");
+        assert_eq!(out.stdout.trim(), "hello");
+
+        let out = ctx
+            .run_cmd(
+                "sleep",
+                "ping",
+                &["-n", "30", "127.0.0.1"],
+                Duration::from_millis(500),
+            )
+            .unwrap();
+        assert!(out.timed_out);
+        assert!(out.duration < Duration::from_secs(10), "{out:?}");
+
+        ctx.run_cmd_to_file(
+            "system/x.txt",
+            "cmd",
+            &["/c", "echo out & echo err 1>&2"],
+            Duration::from_secs(20),
+        )
+        .unwrap();
+        let text = fs::read_to_string(ctx.staging.join(r"system\x.txt")).unwrap();
+        assert!(
+            text.contains("out") && text.contains("----- stderr -----"),
+            "{text}"
+        );
+        assert_eq!(ctx.files_of("t").len(), 1);
+        let _ = fs::remove_dir_all(&ctx.staging);
+    }
+
+    #[test]
+    fn powershell_json_is_array() {
+        let ctx = test_ctx("ps").scoped("p");
+        let script = "Get-CimInstance Win32_OperatingSystem | Select-Object Caption, BuildNumber";
+        ctx.powershell_json("system/cim/os.json", script, Duration::from_secs(120))
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(ctx.staging.join(r"system\cim\os.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v.as_array().map(Vec::len), Some(1), "{v}");
+        assert!(v[0]["BuildNumber"].is_string(), "{v}");
+        // Quotes and a single scalar survive the -EncodedCommand round trip.
+        ctx.powershell_json(
+            "q.json",
+            r#"'a "quoted" ''string'''"#,
+            Duration::from_secs(120),
+        )
+        .unwrap();
+        let q = fs::read_to_string(ctx.staging.join("q.json")).unwrap();
+        let q: serde_json::Value = serde_json::from_str(&q).unwrap();
+        assert_eq!(q, serde_json::json!(["a \"quoted\" 'string'"]));
+        assert!(
+            ctx.powershell_json("bad.json", "throw 'boom'", Duration::from_secs(120))
+                .is_err()
+                || fs::read_to_string(ctx.staging.join("bad.json")).is_ok_and(|s| s.trim() == "[]")
+        );
+        let _ = fs::remove_dir_all(&ctx.staging);
+    }
+
+    #[test]
+    fn copy_helpers() {
+        let ctx = test_ctx("copy").scoped("c");
+        let src = ctx.staging.join("src");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("a.log"), b"0123456789").unwrap();
+        fs::write(src.join(r"sub\b.dmp"), vec![1u8; 100]).unwrap();
+        fs::write(src.join(r"sub\c.txt"), b"small").unwrap();
+
+        let r = ctx
+            .copy_capped(&src.join("a.log"), "logs/a.log", CopyLimits::tail(4))
+            .unwrap();
+        assert!(r.truncated);
+        assert_eq!(fs::read(&r.dst).unwrap(), b"6789");
+        let r = ctx
+            .copy_capped(&src.join("a.log"), "logs/h.log", CopyLimits::head(4))
+            .unwrap();
+        assert_eq!(fs::read(&r.dst).unwrap(), b"0123");
+        assert!(
+            ctx.copy_capped(&src.join("missing"), "x", CopyLimits::UNLIMITED)
+                .is_err()
+        );
+
+        let t = ctx
+            .copy_tree_capped(
+                &src,
+                "tree",
+                &TreeLimits::new().max_file_bytes(50, Oversize::Skip),
+            )
+            .unwrap();
+        assert_eq!(t.copied.len(), 2, "{t:?}");
+        assert_eq!(t.skipped.len(), 1);
+        let t = ctx
+            .copy_tree_capped(&src, "dumps", &TreeLimits::new().extensions(&["dmp"]))
+            .unwrap();
+        assert_eq!(t.copied.len(), 1);
+        assert_eq!(t.copied[0].rel, "dumps/sub/b.dmp");
+        assert!(
+            ctx.copy_tree_capped(&src.join("nope"), "n", &TreeLimits::new())
+                .unwrap()
+                .source_missing
+        );
+        assert!(
+            ctx.files_of("c")
+                .iter()
+                .any(|f| f.path == "dumps/sub/b.dmp")
+        );
+        let _ = fs::remove_dir_all(&ctx.staging);
+    }
+}
