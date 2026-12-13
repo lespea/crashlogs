@@ -12,7 +12,7 @@
 //! - [`BootConfig`] (both modes): `bcdedit /enum all /v`; offline also the target's own
 //!   `Boot\BCD` via `bcdedit /store` on a temporary COPY of the hive (never the original);
 //!   `reagentc /info` live only.
-//! - [`DiskCheck`] (only with `--deep`, only when the target root is a drive root `X:\`):
+//! - [`DiskCheck`] (not with `--lite`; only when the target root is a drive root `X:\`):
 //!   `fsutil dirty query X:`, `fsutil repair state X:` and a read-only `chkdsk X:` (no
 //!   switches), all into [`CHKDSK_SCAN_TXT`] in `===== <command> =====` sections. `chkdsk /scan`
 //!   is deliberately NOT used: it repairs online by default (see [`disk_check_commands`]).
@@ -1174,7 +1174,7 @@ fn target_bcd_store(ctx: &Ctx, r: &mut CollectorReport, boot_dir: &Path) {
 }
 
 // =============================================================================================
-// Collector 3: read-only disk check (--deep): fsutil queries + plain chkdsk
+// Collector 3: read-only disk check (not with --lite): fsutil queries + plain chkdsk
 // =============================================================================================
 
 struct DiskCheck;
@@ -1313,7 +1313,7 @@ impl Collector for DiskCheck {
 
 fn disk_check_applies(deep: bool, root: &Path) -> Applicability {
     if !deep {
-        Applicability::Skip("needs --deep".into())
+        Applicability::Skip("skipped with --lite".into())
     } else if drive_root_letter(root).is_none() {
         Applicability::Skip(format!(
             "target {} is not a drive root (X:\\)",
@@ -1907,11 +1907,11 @@ Startup Repair has tried several times but still cannot determine the cause of t
         let ctx = offline_ctx(&base.join("r"), &base.join("s"));
         assert_eq!(
             DiskCheck.applies(&ctx),
-            Applicability::Skip("needs --deep".into())
+            Applicability::Skip("skipped with --lite".into())
         );
         let _ = fs::remove_dir_all(&base);
 
-        // Only a drive root qualifies (review #13: `--offline D:\some\dir --deep`).
+        // Only a drive root qualifies (review #13: `--offline D:\some\dir`).
         assert_eq!(
             disk_check_applies(true, Path::new(r"D:\")),
             Applicability::Yes
@@ -1926,7 +1926,7 @@ Startup Repair has tried several times but still cannot determine the cause of t
         ));
         assert!(matches!(
             disk_check_applies(false, Path::new(r"D:\")),
-            Applicability::Skip(s) if s == "needs --deep"
+            Applicability::Skip(s) if s == "skipped with --lite"
         ));
     }
 

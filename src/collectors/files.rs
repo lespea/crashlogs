@@ -7,7 +7,7 @@
 //! - **Crash dumps**: `<win>\Minidump\*.dmp` (newest 50, each <= 64 MB),
 //!   `<win>\LiveKernelReports\**` (newest 10, each <= 512 MB), `<win>\MEMORY.DMP` metadata,
 //!   and [`DUMP_INVENTORY_JSON`].
-//! - **Full memory dump**: copies `<win>\MEMORY.DMP`, only with `--include-full-dump` (own
+//! - **Full memory dump**: copies `<win>\MEMORY.DMP`, not with `--lite` (own
 //!   collector with a long budget; checks free space in staging first).
 //! - **Windows Error Reporting**: `<root>\ProgramData\Microsoft\Windows\WER\Report{Archive,Queue}`
 //!   (small files; dumps newest 20, each <= 256 MB) and `CrashDumps` of every profile (newest
@@ -257,7 +257,7 @@ impl Collector for CrashDumps {
                 let note = if ctx.flags.include_full_dump {
                     format!("copied by the \"{FULL_MEMORY_DUMP}\" collector to {MEMORY_DMP}")
                 } else {
-                    "not copied: full memory dump (use --include-full-dump to include it)".into()
+                    "not copied: full memory dump (skipped with --lite)".into()
                 };
                 r.note(format!(
                     "MEMORY.DMP: {}, modified {}; {note}",
@@ -311,7 +311,7 @@ impl Collector for CrashDumps {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Full memory dump (only with --include-full-dump)
+// Full memory dump (not with --lite)
 // ---------------------------------------------------------------------------------------------
 
 struct FullMemoryDump {
@@ -331,7 +331,7 @@ impl Collector for FullMemoryDump {
         if ctx.flags.include_full_dump {
             Applicability::Yes
         } else {
-            Applicability::Skip("needs --include-full-dump".into())
+            Applicability::Skip("skipped with --lite".into())
         }
     }
 
@@ -1413,7 +1413,7 @@ mod tests {
         assert_eq!(inv.len(), 2 + 1 + 13, "{inv:#?}");
         let mem = entry(&inv, r"Windows\MEMORY.DMP");
         assert_eq!((mem.bytes, mem.copied_to.as_deref()), (5000, None));
-        assert!(mem.note.contains("--include-full-dump"), "{}", mem.note);
+        assert!(mem.note.contains("--lite"), "{}", mem.note);
         assert!(!mem.modified.is_empty());
         let big = entry(&inv, r"USBHUB3\big.dmp");
         assert!(

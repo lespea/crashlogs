@@ -18,7 +18,7 @@ use jiff::{Timestamp, ZonedDateTime};
 
 use crashlogs::archive::{self, ArchiveWriter, Batch, BatchFile, WriterOptions};
 use crashlogs::cli::{Cli, Cmd};
-use crashlogs::ctx::{self, Ctx, Flags, Settings, Since, human_bytes};
+use crashlogs::ctx::{self, Ctx, Settings, Since, human_bytes};
 use crashlogs::model::{
     self, ArchiveMeta, CollectorEntry, FINAL_ENTRIES, MANIFEST_JSON, Manifest, ManifestFile,
     Options, RunInfo, SUMMARY_JSON, SUMMARY_TXT, StagingInfo, Status, Totals,
@@ -147,11 +147,7 @@ fn collect(cli: &Cli) -> (ExitCode, Option<Detection>) {
     }
 
     let hostname = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into());
-    let flags = Flags {
-        include_full_dump: cli.include_full_dump,
-        include_security: cli.include_security,
-        deep: cli.deep,
-    };
+    let flags = cli.flags();
     let ctx = match Ctx::new(Settings {
         target: det.target.clone(),
         detection: det.clone(),
@@ -274,9 +270,10 @@ fn collect(cli: &Cli) -> (ExitCode, Option<Detection>) {
         options: Options {
             days: cli.days,
             level: cli.level,
-            include_full_dump: cli.include_full_dump,
-            include_security: cli.include_security,
-            deep: cli.deep,
+            lite: cli.lite,
+            include_full_dump: flags.include_full_dump,
+            include_security: flags.include_security,
+            deep: flags.deep,
         },
         output_dir: out.dir.display().to_string(),
         output_dir_reason: out.reason.clone(),

@@ -27,7 +27,7 @@ use crate::model::{CollectorEntry, Status};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Applicability {
     Yes,
-    /// Printed as `[skip] name: reason` (e.g. "offline", "needs --deep").
+    /// Printed as `[skip] name: reason` (e.g. "offline", "skipped with --lite").
     Skip(String),
 }
 

@@ -22,15 +22,11 @@ pub struct Cli {
     /// zstd compression level (1-22).
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(i32).range(1..=22))]
     pub level: i32,
-    /// Also copy the full MEMORY.DMP (can be many GB, may hold sensitive data).
+    /// Quick run for testing: skip the slow or large parts (read-only chkdsk, msinfo32, DISM,
+    /// powercfg reports, the full MEMORY.DMP and the Security event log). By default everything
+    /// is collected.
     #[arg(long)]
-    pub include_full_dump: bool,
-    /// Also export the Security event log (sensitive).
-    #[arg(long)]
-    pub include_security: bool,
-    /// Slower extra checks (read-only disk check: fsutil + plain chkdsk, powercfg reports).
-    #[arg(long)]
-    pub deep: bool,
+    pub lite: bool,
     /// Don't open Explorer at the end.
     #[arg(long)]
     pub no_open: bool,
@@ -54,6 +50,17 @@ pub struct Cli {
     /// output volumes, otherwise no split).
     #[arg(long, hide = true, value_name = "BYTES", value_parser = parse_size)]
     pub max_part_bytes: Option<u64>,
+}
+
+impl Cli {
+    /// What gets collected: everything, unless `--lite`.
+    pub fn flags(&self) -> crate::ctx::Flags {
+        crate::ctx::Flags {
+            include_full_dump: !self.lite,
+            include_security: !self.lite,
+            deep: !self.lite,
+        }
+    }
 }
 
 /// `123`, `64K`, `500M`, `4G`, `1T` (binary units, case-insensitive, optional `B`/`iB`).
@@ -101,7 +108,12 @@ mod tests {
         assert!(c.command.is_none() && c.out.is_none() && c.offline.is_none());
         assert!(c.max_bytes.is_none() && c.max_archive_bytes.is_none());
         assert!(c.max_part_bytes.is_none());
-        assert!(!(c.include_full_dump || c.include_security || c.deep || c.no_open || c.no_pause));
+        assert!(!(c.lite || c.no_open || c.no_pause));
+        let f = c.flags();
+        assert!(
+            f.include_full_dump && f.include_security && f.deep,
+            "default is everything"
+        );
     }
 
     #[test]
@@ -114,9 +126,7 @@ mod tests {
             "D:\\o",
             "--level",
             "19",
-            "--include-full-dump",
-            "--include-security",
-            "--deep",
+            "--lite",
             "--no-open",
             "--no-pause",
             "--offline",
@@ -125,7 +135,9 @@ mod tests {
         .unwrap();
         assert_eq!((c.days, c.level), (7, 19));
         assert_eq!(c.offline.as_deref(), Some("E:"));
-        assert!(c.include_full_dump && c.include_security && c.deep && c.no_open && c.no_pause);
+        assert!(c.lite && c.no_open && c.no_pause);
+        let f = c.flags();
+        assert!(!(f.include_full_dump || f.include_security || f.deep));
         assert!(Cli::try_parse_from(["crashlogs", "--level", "30"]).is_err());
     }
 

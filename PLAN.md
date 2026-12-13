@@ -32,7 +32,7 @@ that the tool:
 | Elevation | Embedded manifest `requireAdministrator` (`embed-manifest` build dep) | Double-click → UAC prompt → done. |
 | Runtime deps | Static CRT (`.cargo/config.toml`: `+crt-static`) | Runs without the VC++ redistributable. |
 | Output location | Same folder as the exe (fallback: Desktop, then `%TEMP%`), `--out` to override | When elevated as a different admin account, "Desktop" can be the wrong profile. |
-| Privacy | Security log and full `MEMORY.DMP` are **off** by default (`--include-security`, `--include-full-dump`) | Both can hold sensitive data and the full dump can be many GB. |
+| Defaults | **Everything** is collected by default (Security log, full `MEMORY.DMP` within the size caps, read-only chkdsk, msinfo32, powercfg, offline DISM). `--lite` turns those off for quick test runs. | The person running it will never pass flags. |
 
 ## Behaviour
 
@@ -68,8 +68,8 @@ next writable output location instead. On a FAT/FAT32 output volume the archive 
 complete parts below 3.9 GiB (`<name>-part2.tar.zst`, ...; `--max-part-bytes`); `unpack` reads
 all parts and re-joins files that were split across them.
 
-CLI (clap): `--days N` (default 30), `--out DIR`, `--level N` (default 10), `--include-full-dump`,
-`--include-security`, `--deep`, `--no-open`, `--no-pause`, `--offline <DRIVE>`, subcommand `unpack`.
+CLI (clap): `--days N` (default 30), `--out DIR`, `--level N` (default 10), `--lite`,
+`--no-open`, `--no-pause`, `--offline <DRIVE>`, subcommand `unpack`.
 Hidden (testing/tuning): `--jobs N` (4), `--max-bytes SIZE`, `--max-archive-bytes SIZE`,
 `--max-part-bytes SIZE` (sizes like `500M`, `4G`).
 
@@ -99,10 +99,10 @@ Hidden (testing/tuning): `--jobs N` (4), `--max-bytes SIZE`, `--max-archive-byte
   rooted at the offline drive, offline registry via `RegLoadAppKey` on copies of the `SYSTEM` and
   `SOFTWARE` hives (dump config, drivers/services with start type, installed programs, BIOS info),
   `bcdedit /enum all`, `reagentc /info`; hotfixes come from the CBS packages in the SOFTWARE
-  hive copy by default. Only with `--deep`: `dism /image:<drive>\ /get-packages` (it loads the
+  hive copy by default. Unless `--lite`: `dism /image:<drive>\ /get-packages` (it loads the
   offline hives read-write) and a read-only disk check (`fsutil dirty query <drive>`,
   `fsutil repair state <drive>`, then plain `chkdsk <drive>` with no switches).
-- Skipped offline (marked `[skip] offline`): CIM/PowerShell, msinfo32 (live, `--deep` only), dxdiag, tasklist,
+- Skipped offline (marked `[skip] offline`): CIM/PowerShell, msinfo32 (live, not with `--lite`), dxdiag, tasklist,
   powercfg, live `EvtExportLog`.
 - The scaffold must build and run on plain WinPE: static CRT only, no PowerShell dependency in the
   offline path, and graceful handling of missing system DLLs or APIs.
@@ -122,7 +122,7 @@ events/
 dumps/
   minidump/*.dmp            C:\Windows\Minidump, newest 50, each ≤ 64 MB
   LiveKernelReports/**      newest 10 files, ≤ 512 MB each
-  MEMORY.DMP                only with --include-full-dump
+  MEMORY.DMP                not with --lite
 wer/
   ReportArchive/**, ReportQueue/**   Report.wer + small files; .dmp/.hdmp ≤ 256 MB, newest 20
   CrashDumps/**             %LOCALAPPDATA%\CrashDumps for each profile, newest 20 per profile,
@@ -160,7 +160,7 @@ Microsoft-Windows-DriverFrameworks-UserMode/Operational, Microsoft-Windows-Ntfs/
 Microsoft-Windows-StorPort/Operational, Microsoft-Windows-Resource-Exhaustion-Detector/Operational,
 Microsoft-Windows-WER-Diag/Operational, Microsoft-Windows-WindowsUpdateClient/Operational,
 Microsoft-Windows-Windows Defender/Operational, Microsoft-Windows-MemoryDiagnostics-Results/Debug,
-plus Security only with `--include-security`. Channels that don't exist are skipped (`[skip]`).
+plus Security (not with `--lite`). Channels that don't exist are skipped (`[skip]`).
 
 ### Key events (rendered into key_events.jsonl)
 
@@ -191,7 +191,7 @@ Each check prints `OK / WARN / BAD / UNKNOWN` plus one or two lines of evidence:
 
 - **Boot failures (first):** each SrtTrail.txt session with its date, "Root cause found" and
   the tests that failed; BCD sanity (`{default}` device/osdevice resolve, `recoveryenabled`);
-  WinRE enabled; boot-time chkdsk results (and, with `--deep`, the read-only disk check:
+  WinRE enabled; boot-time chkdsk results (and, unless `--lite`, the read-only disk check:
   `fsutil dirty query`, `fsutil repair state`, plain `chkdsk`); updates or driver installs
   within 48h before the first failure.
 - **Crash history:** counts and timeline of BSODs by bugcheck code with names (0x124 WHEA,
@@ -283,7 +283,7 @@ The crate is a library (`src/lib.rs`) plus a thin bin, so pub items never trigge
   `ctx.detection` (reason, `error`, `other_candidates`, `winpe`), `ctx.days`, `ctx.since` (`cutoff:
   jiff::Timestamp`, `xpath()` = `*[System[TimeCreated[timediff(@SystemTime) <= MS]]]`,
   `time_condition()`, `window_ms()`, `contains(ts)`, `contains_system_time(st)`), `ctx.flags
-  {include_full_dump, include_security, deep}`, `ctx.staging`, `ctx.elevated`, `ctx.winpe`,
+  {include_full_dump, include_security, deep} (all true unless --lite)`, `ctx.staging`, `ctx.elevated`, `ctx.winpe`,
   `ctx.hostname`, `ctx.host_windows_dir`/`host_system32` (the RUNNING OS: run tools from there).
 - **Outputs:** `ctx.path(rel)` → staging path, parents created, file attributed to the collector in
   the manifest (that is how `files` per collector is computed: every path from `path()`/`dir(rel)`

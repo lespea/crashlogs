@@ -7,7 +7,8 @@ keeps crashing. It only reads from your PC: it doesn't change any settings or fi
 
 1. Double-click `crashlogs.exe`.
 2. Click **Yes** when Windows asks for administrator permission.
-3. Wait 2–5 minutes while it works. A black window shows its progress.
+3. Wait while it works: usually 5–15 minutes, longer on a slow disk. A black window shows its
+   progress. Leave it running.
 4. When it finishes, it prints `DONE. Please send this file:` and opens the folder with the file
    selected. The file is named like `crashlogs-<PC name>-<date>.tar.zst` and is saved next to
    `crashlogs.exe`.
@@ -37,23 +38,23 @@ Windows event logs (last 30 days), crash dumps and error reports, Startup Repair
 configuration, hardware, driver and disk-health information, installed programs, and Windows
 setup/update logs. The `SUMMARY.txt` inside the archive lists what it found.
 
-It does **not** collect the Security event log or the full memory dump (`MEMORY.DMP`), because
-they can contain personal data. The full dump can also be many GB. To include them, add
-`--include-security` or `--include-full-dump`.
+It collects everything by default, including a read-only disk check, msinfo32, power reports,
+the Security event log and the full memory dump (`MEMORY.DMP`, if it fits the size limits
+below). The Security log and the full dump can contain personal data.
 
 ## Options (for the person debugging)
 
 ```
-crashlogs.exe [--days N] [--out DIR] [--deep] [--include-full-dump] [--include-security]
-              [--offline E:] [--level N] [--no-open] [--no-pause]
+crashlogs.exe [--days N] [--out DIR] [--lite] [--offline E:] [--level N] [--no-open]
+              [--no-pause]
 crashlogs.exe unpack <file.tar.zst> [dir]
 hidden: --jobs N (collectors at once, 4), --max-bytes SIZE (staging budget),
         --max-archive-bytes SIZE (8G), --max-part-bytes SIZE (3.9G on FAT32)
 ```
 
-`--deep` adds a read-only disk check (`fsutil dirty query`, `fsutil repair state`, plain
-`chkdsk` with no switches), msinfo32, `powercfg /energy` and `/sleepstudy`, and offline the DISM
-package list (slower). `--level` is the zstd level (default 10). `unpack` extracts an archive
+`--lite` is a quick run for testing. It skips the read-only disk check (`fsutil dirty query`,
+`fsutil repair state`, plain `chkdsk` with no switches), msinfo32, `powercfg /energy` and
+`/sleepstudy`, the offline DISM package list, the full `MEMORY.DMP` and the Security log. `--level` is the zstd level (default 10). `unpack` extracts an archive
 without needing a separate zstd tool; given any part of a split archive it extracts all parts
 and re-joins files split across them.
 

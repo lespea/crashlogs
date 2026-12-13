@@ -2,7 +2,7 @@
 //!
 //! Two collectors so the runner can run them in parallel:
 //! - **"Event logs (raw)"**: live → `EvtExportLog` of every channel in [`EXPORT_CHANNELS`]
-//!   limited with `ctx.since.xpath()` (Security only with `--include-security`; missing channels
+//!   limited with `ctx.since.xpath()` (Security not with `--lite`; missing channels
 //!   are a note, access denied a warning); offline → verbatim copy of the channel's `.evtx`
 //!   from `<target>\Windows\System32\winevt\Logs` (files over [`MAX_RAW_EVTX_BYTES`] are
 //!   skipped with a warning; the key events are still read from the original).
@@ -72,7 +72,7 @@ pub const EXPORT_CHANNELS: &[&str] = &[
     "Microsoft-Windows-MemoryDiagnostics-Results/Debug",
 ];
 
-/// Only with `--include-security`.
+/// Not with `--lite`.
 const SECURITY_CHANNEL: &str = "Security";
 
 /// At most this many (newest) events per (provider, event id) in key_events.*.
@@ -303,7 +303,7 @@ fn run_raw(ctx: &Ctx, stop: &Stopper) -> CollectorReport {
         export_raw_live(ctx, &mut r, stop);
     }
     if !ctx.flags.include_security {
-        r.note("Security log not collected (use --include-security)");
+        r.note("Security log not collected (--lite)");
     }
     if stop.deadline_hit() {
         r.note(PARTIAL_NOTE);

@@ -4,21 +4,21 @@
 //! - `System commands` (live): systeminfo, driverquery, pnputil, tasklist, ipconfig, verifier,
 //!   powercfg, `env.txt`.
 //! - `dxdiag` (live, slow; waits for its output file to settle).
-//! - `msinfo32` (live, `--deep` only): ~100 s and mostly a duplicate of the CIM data.
+//! - `msinfo32` (live, not with `--lite`): ~100 s and mostly a duplicate of the CIM data.
 //! - `CIM/WMI` (live): every `model::CIM_CLASSES` + `hotfixes.json` via `ctx.powershell_json`.
 //! - `Registry exports` (live): raw `reg export` dumps into `registry/*.reg`.
 //! - `Registry and services` (both modes): typed `registry/*.json`, `services.json`,
-//!   `installed_programs.json`, `pending_reboot.json`, and offline without `--deep` also
+//!   `installed_programs.json`, `pending_reboot.json`, and offline with `--lite` also
 //!   `hotfixes.json` from the CBS package list. Offline the target's SYSTEM/SOFTWARE hives
 //!   (+ `.LOG1/.LOG2`) are copied to a scratch dir OUTSIDE staging (see [`hive_scratch_dir`];
 //!   SYSTEM holds the boot key, so a copy must never reach the archive), loaded privately
 //!   with `RegLoadAppKeyW`, and unloaded + deleted on every exit path (error, panic,
 //!   cancellation). The target's own hive files are only ever read. No PowerShell offline.
-//! - `DISM offline image` (offline, `--deep` only): `dism /image:<root> /get-packages|
-//!   /get-drivers`, plus `hotfixes.json` parsed from the package list. `--deep` only because
+//! - `DISM offline image` (offline, not with `--lite`): `dism /image:<root> /get-packages|
+//!   /get-drivers`, plus `hotfixes.json` parsed from the package list. Not with `--lite` because
 //!   DISM loads the image's SOFTWARE/COMPONENTS/SYSTEM hives read-write: dirty hives get their
 //!   logs replayed and flushed back, i.e. it modifies the system being diagnosed.
-//! - `Power diagnostics` (live, `--deep`): `powercfg /energy`, `powercfg /sleepstudy`.
+//! - `Power diagnostics` (live, not with `--lite`): `powercfg /energy`, `powercfg /sleepstudy`.
 //!
 //! Conventions beyond `model.rs`:
 //! - CIM JSON: `Cim*` properties dropped; DateTime properties are RFC3339 UTC strings
@@ -30,14 +30,14 @@
 //! - `hotfixes.json`: `{HotFixID, Description, InstalledOn (yyyy-MM-dd), InstalledBy, Caption}`
 //!   live. Offline the same keys (InstalledBy/Caption empty; HotFixID `KBnnnnnnn` from the
 //!   package name or empty) plus `PackageIdentity` and `State`, and:
-//!   - without `--deep` (best effort, from the offline SOFTWARE hive copy,
+//!   - with `--lite` (best effort, from the offline SOFTWARE hive copy,
 //!     `Component Based Servicing\Packages\<identity>`): only packages with `Visibility` 1 (or
 //!     none), the ones DISM lists; `State` = `CurrentState` as DISM names it (`Installed`,
 //!     `Superseded`, `Staged`, ... or `Unknown (0xNN)`); `InstallTime` = RFC3339 UTC from
 //!     `InstallTimeHigh/Low` (FILETIME) and `InstalledOn` its UTC date; `InstallClient`;
 //!     `Description` empty (the release type lives in the .mum, not the registry);
 //!     `Source` = `CBS registry`.
-//!   - with `--deep` (DISM): `ReleaseType` (also in `Description`), `InstallTime` (raw DISM
+//!   - by default (DISM): `ReleaseType` (also in `Description`), `InstallTime` (raw DISM
 //!     text), `InstalledOn` parsed from it.
 //! - Extra registry JSON: `registry/WER.json` and `registry/Run.json` (key path →
 //!   [`RegistryValues`]), `registry/ComputerName.json`, `registry/SessionManager.json`
@@ -404,10 +404,10 @@ impl Collector for Commands {
     }
 }
 
-/// Live-only collectors that also need `--deep`: `Skip("offline")`, else `Skip("needs --deep")`.
+/// Live-only collectors skipped by `--lite`: `Skip("offline")`, else `Skip("skipped with --lite")`.
 fn live_deep_only(ctx: &Ctx) -> Applicability {
     match Applicability::live_only(ctx) {
-        Applicability::Yes if !ctx.flags.deep => Applicability::Skip("needs --deep".into()),
+        Applicability::Yes if !ctx.flags.deep => Applicability::Skip("skipped with --lite".into()),
         a => a,
     }
 }
@@ -416,7 +416,7 @@ struct PowerDeep;
 
 impl Collector for PowerDeep {
     fn name(&self) -> &'static str {
-        "Power diagnostics (--deep)"
+        "Power diagnostics"
     }
     /// Rough typical run time; the runner starts the longest first.
     fn expected(&self) -> Duration {
@@ -490,7 +490,7 @@ fn run_report_tool(
     Ok(r)
 }
 
-/// `--deep` only: takes ~100 s and most of the .nfo duplicates `system/cim/*.json`.
+/// Not with `--lite`: takes ~100 s and most of the .nfo duplicates `system/cim/*.json`.
 struct Msinfo32;
 
 impl Collector for Msinfo32 {
@@ -1964,7 +1964,7 @@ impl Collector for Registry {
                 r.note(n);
             }
             write_registry_files(ctx, &roots, &scm, &windows_dir, &root, &mut r);
-            // Offline the DISM collector (--deep) writes hotfixes.json instead.
+            // Offline the DISM collector (not with --lite) writes hotfixes.json instead.
             if ctx.target.is_offline() && !ctx.flags.deep && !ctx.is_cancelled() {
                 write_cbs_hotfixes(ctx, &roots, &mut r);
             }
@@ -2074,7 +2074,7 @@ fn cbs_hotfixes(ctx: &Ctx, roots: &Roots) -> Option<Vec<Json>> {
     Some(rows)
 }
 
-/// Offline without `--deep`: hotfixes.json from the SOFTWARE hive copy instead of DISM
+/// Offline with `--lite`: hotfixes.json from the SOFTWARE hive copy instead of DISM
 /// (which would modify the target).
 fn write_cbs_hotfixes(ctx: &Ctx, roots: &Roots, r: &mut CollectorReport) {
     if roots.software.is_none() {
@@ -2091,7 +2091,7 @@ fn write_cbs_hotfixes(ctx: &Ctx, roots: &Roots, r: &mut CollectorReport) {
         return;
     }
     r.note(format!(
-        "{} packages from the CBS registry in hotfixes.json (dism /get-packages needs --deep)",
+        "{} packages from the CBS registry in hotfixes.json (dism /get-packages is skipped with --lite)",
         rows.len()
     ));
     if let Err(e) = ctx.write_json(HOTFIXES_JSON, &rows) {
@@ -2177,9 +2177,9 @@ fn parse_dism_packages(text: &str) -> Vec<Json> {
     rows.into_iter().map(Json::Object).collect()
 }
 
-/// Offline, `--deep` only: `dism /image:` loads the image's SOFTWARE/COMPONENTS/SYSTEM hives
+/// Offline, not with `--lite`: `dism /image:` loads the image's SOFTWARE/COMPONENTS/SYSTEM hives
 /// read-write (dirty hives get their logs replayed and flushed back), so it modifies the
-/// target. Without `--deep`, hotfixes.json comes from the CBS registry (`Registry and
+/// target. With `--lite`, hotfixes.json comes from the CBS registry (`Registry and
 /// services`).
 struct DismOffline;
 
@@ -2195,7 +2195,7 @@ impl Collector for DismOffline {
         if !ctx.target.is_offline() {
             Applicability::Skip("offline only (live uses Get-HotFix)".into())
         } else if !ctx.flags.deep {
-            Applicability::Skip("needs --deep".into())
+            Applicability::Skip("skipped with --lite".into())
         } else {
             Applicability::Yes
         }
@@ -2747,7 +2747,7 @@ mod tests {
         let _ = fs::remove_dir_all(&ctx.staging);
     }
 
-    // ---- --deep gating -----------------------------------------------------------------------
+    // ---- --lite gating -----------------------------------------------------------------------
 
     /// Unique temp path for a test (staging dirs and fake target roots).
     fn unique_temp(name: &str) -> PathBuf {
@@ -2761,7 +2761,7 @@ mod tests {
         ))
     }
 
-    /// A Ctx for `target` with `--deep` on or off (test_ctx is always live, no flags).
+    /// A Ctx for `target` with the slow parts on or off (--lite) (test_ctx is always live, no flags).
     fn ctx_for(name: &str, target: Target, deep: bool) -> Ctx {
         Ctx::new(Settings {
             target: target.clone(),
@@ -2797,7 +2797,7 @@ mod tests {
     #[test]
     fn deep_only_collectors_skip_without_deep() {
         let root = unique_temp("deep-root");
-        let needs_deep = Applicability::Skip("needs --deep".into());
+        let needs_deep = Applicability::Skip("skipped with --lite".into());
         let cases = [
             ("deep-l0", Target::Live, false),
             ("deep-l1", Target::Live, true),

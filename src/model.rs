@@ -123,7 +123,7 @@ pub fn evtx_file_name(channel: &str) -> String {
 pub const MINIDUMP_DIR: &str = "dumps/minidump";
 /// contract: files.rs. `<windows>\LiveKernelReports\**`, newest 10 files, each <= 512 MB.
 pub const LIVE_KERNEL_REPORTS_DIR: &str = "dumps/LiveKernelReports";
-/// contract: files.rs. `<windows>\MEMORY.DMP`, only with `--include-full-dump`.
+/// contract: files.rs. `<windows>\MEMORY.DMP`, not with `--lite`.
 pub const MEMORY_DMP: &str = "dumps/MEMORY.DMP";
 /// contract: files.rs. JSON array of [`FileInventoryEntry`] for every dump file found
 /// (minidumps, MEMORY.DMP, LiveKernelReports), whether or not it was copied.
@@ -174,7 +174,7 @@ pub const REAGENTC_INFO_TXT: &str = "boot/reagentc_info.txt";
 /// when `note` doesn't start with "not found" / "metadata unavailable:"; 0-byte RegBack is
 /// normal since Windows 10 1803.
 pub const BOOTSTAT_JSON: &str = "boot/bootstat.json";
-/// contract: boot.rs, only with `--deep`. Read-only disk check of the target volume in
+/// contract: boot.rs, not with `--lite`. Read-only disk check of the target volume in
 /// `===== <command> =====` sections: `fsutil dirty query X:`, `fsutil repair state X:`, then
 /// plain `chkdsk X:` (no switches, i.e. read-only). Collector "Disk check (read-only chkdsk,
 /// fsutil)".
@@ -196,7 +196,7 @@ pub const BCDEDIT_TARGET_STORE_TXT: &str = "boot/bcdedit_store_target_root.txt";
 
 /// contract: sysinfo.rs. `systeminfo` (live only).
 pub const SYSTEMINFO_TXT: &str = "system/systeminfo.txt";
-/// contract: sysinfo.rs. `msinfo32 /nfo` (live, `--deep` only, slow).
+/// contract: sysinfo.rs. `msinfo32 /nfo` (live, not with `--lite`, slow).
 pub const MSINFO32_NFO: &str = "system/msinfo32.nfo";
 /// contract: sysinfo.rs. `dxdiag /t` (live only, slow).
 pub const DXDIAG_TXT: &str = "system/dxdiag.txt";
@@ -214,9 +214,9 @@ pub const SERVICES_JSON: &str = "system/services.json";
 /// contract: sysinfo.rs. JSON array of [`InstalledProgram`] (Uninstall keys, both views).
 pub const INSTALLED_PROGRAMS_JSON: &str = "system/installed_programs.json";
 /// contract: sysinfo.rs. JSON array. Live: `Get-HotFix`; offline: CBS packages from the
-/// SOFTWARE hive copy (default) or a `dism /get-packages` parse with `--deep`.
+/// SOFTWARE hive copy (default) or a `dism /get-packages` parse (default; `--lite` uses the hive).
 pub const HOTFIXES_JSON: &str = "system/hotfixes.json";
-/// contract: sysinfo.rs. `dism /image:<root> /get-packages` (offline, `--deep` only).
+/// contract: sysinfo.rs. `dism /image:<root> /get-packages` (offline, not with `--lite`).
 pub const DISM_PACKAGES_TXT: &str = "system/dism_packages.txt";
 /// contract: sysinfo.rs. `verifier /querysettings` (live only).
 pub const VERIFIER_TXT: &str = "system/verifier.txt";
@@ -500,6 +500,9 @@ pub struct CollectorEntry {
 pub struct Options {
     pub days: u32,
     pub level: i32,
+    /// --lite: the three below are off.
+    #[serde(default)]
+    pub lite: bool,
     pub include_full_dump: bool,
     pub include_security: bool,
     pub deep: bool,

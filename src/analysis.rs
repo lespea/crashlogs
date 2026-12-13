@@ -3998,7 +3998,7 @@ fn check_dumps_present(i: &Inputs, f: &Facts) -> CheckResult {
             if m.copied_to.is_some() {
                 "copied"
             } else {
-                "not copied: use --include-full-dump if needed"
+                "not copied (run without --lite to include it)"
             },
             if m.note.is_empty() {
                 String::new()
