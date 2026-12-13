@@ -38,6 +38,10 @@ Windows event logs (last 30 days), crash dumps and error reports, Startup Repair
 configuration, hardware, driver and disk-health information, installed programs, and Windows
 setup/update logs. The `SUMMARY.txt` inside the archive lists what it found.
 
+Disk health includes the drives' own SMART data, read directly like CrystalDiskInfo does
+(NVMe health log; SATA SMART attributes), also from WinRE. Disks behind USB adapters or RAID /
+Intel RST controllers are listed with the reason SMART could not be read.
+
 It collects everything by default, including a read-only disk check, msinfo32, power reports,
 the Security event log and the full memory dump (`MEMORY.DMP`, if it fits the size limits
 below). The Security log and the full dump can contain personal data.

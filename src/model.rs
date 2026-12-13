@@ -229,6 +229,12 @@ pub const ENV_TXT: &str = "system/env.txt";
 /// contract: sysinfo.rs. JSON object: pending-reboot indicators found
 /// (`{"RebootPending": true, "PendingFileRenameOperations": [...], ...}`), live and offline.
 pub const PENDING_REBOOT_JSON: &str = "system/pending_reboot.json";
+/// contract: smart.rs (live and offline). JSON array, one object per `\\.\PhysicalDriveN`
+/// that opened: `{"disk":"PhysicalDrive0","model","serial","firmware","bus","size_bytes"?,
+/// "method":"nvme-log"|"ata-smart"|"ata-passthrough"|null,"error"?,"nvme"?:{..},"ata"?:[..]}`.
+/// `error` (why SMART was not read; starts with `access denied` when admin rights are
+/// missing) is set when neither `nvme` nor `ata` is. See `collectors::smart::SmartDisk`.
+pub const SMART_JSON: &str = "system/smart.json";
 /// contract: sysinfo.rs. `system/cim/<Class>.json` (live only), see [`cim_path`].
 pub const CIM_DIR: &str = "system/cim";
 

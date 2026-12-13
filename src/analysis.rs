@@ -659,6 +659,8 @@ pub struct Inputs {
     pub dumps: In<Vec<InvEntry>>,
     pub wer_dumps: In<Vec<InvEntry>>,
     pub pending_reboot: In<Map<String, Value>>,
+    /// `system/smart.json`: one object per physical disk (see `collectors::smart`).
+    pub smart: In<Vec<Value>>,
     pub crash_control: In<Map<String, Value>>,
     pub memory_management: In<Map<String, Value>>,
     pub bios_reg: In<Map<String, Value>>,
@@ -828,6 +830,7 @@ impl Inputs {
             dumps: ld.typed(model::DUMP_INVENTORY_JSON, false),
             wer_dumps: ld.typed(WER_INVENTORY_JSON, false),
             pending_reboot: ld.object(model::PENDING_REBOOT_JSON, false),
+            smart: ld.array(model::SMART_JSON, false),
             crash_control: ld.object(model::REG_CRASH_CONTROL_JSON, false),
             memory_management: ld.object(model::REG_MEMORY_MANAGEMENT_JSON, false),
             bios_reg: ld.object(model::REG_BIOS_JSON, false),
@@ -2024,6 +2027,7 @@ pub fn analyze(i: &Inputs) -> Summary {
             "STORAGE HEALTH",
             vec![
                 ("storage.physical_disks", check_physical_disks),
+                ("storage.smart", check_smart),
                 ("storage.reliability", check_reliability),
                 ("storage.volumes", check_volumes),
             ],
@@ -4364,6 +4368,291 @@ fn check_reliability(i: &Inputs, _f: &Facts) -> CheckResult {
     r
 }
 
+/// SMART verdict for one disk of `system/smart.json` (see `collectors::smart`).
+#[derive(Debug, Clone)]
+struct SmartVerdict {
+    /// `PhysicalDrive0 Samsung SSD 980 [NVMe, 1000 GB]`
+    label: String,
+    /// `None` when SMART was not readable.
+    status: Option<CheckStatus>,
+    /// One evidence line.
+    line: String,
+    /// Not readable because admin rights are missing.
+    admin: bool,
+    /// BAD reasons (`media errors 3`, ...).
+    bad: Vec<String>,
+    /// WARN reasons about the media (not temperature, not cable).
+    warn: Vec<String>,
+    /// WARN reasons about temperature (lifetime counters are common on healthy desktops,
+    /// so they do not feed TOP SUSPECTS).
+    temp: Vec<String>,
+    /// UltraDMA CRC errors (attribute 199): cable/port, not the disk.
+    crc: u64,
+}
+
+/// Raw count of ATA attribute `id`: low 16 bits for 188 (Seagate packs three counters),
+/// low byte for temperatures, low 32 bits otherwise.
+fn ata_raw(attrs: &[Value], id: u64) -> Option<u64> {
+    let a = attrs.iter().find(|a| gu(a, "id") == Some(id))?;
+    let raw = gu(a, "raw")?;
+    Some(match id {
+        188 => raw & 0xFFFF,
+        190 | 194 => raw & 0xFF,
+        _ => raw & 0xFFFF_FFFF,
+    })
+}
+
+fn smart_verdict(d: &Value, elevated: bool) -> SmartVerdict {
+    let disk = gs(d, "disk").unwrap_or_else(|| "disk".into());
+    let model = gs(d, "model").unwrap_or_default();
+    let bus = gs(d, "bus").unwrap_or_default();
+    let size = gu(d, "size_bytes")
+        .map(|b| format!(", {:.0} GB", b as f64 / 1e9))
+        .unwrap_or_default();
+    let label = format!("{disk} {} [{}{size}]", or_q(&model), or_q(&bus));
+    let mut v = SmartVerdict {
+        label: label.clone(),
+        status: None,
+        line: String::new(),
+        admin: false,
+        bad: Vec::new(),
+        warn: Vec::new(),
+        temp: Vec::new(),
+        crc: 0,
+    };
+    let mut info: Vec<String> = Vec::new();
+    if let Some(n) = field(d, "nvme").filter(|n| n.is_object()) {
+        let cw = gu(n, "critical_warning").unwrap_or(0);
+        if cw != 0 {
+            let bits = gs(n, "critical_warning_bits").unwrap_or_default();
+            v.bad.push(format!(
+                "CRITICAL WARNING {cw:#04x} ({})",
+                if bits.is_empty() { "?".into() } else { bits }
+            ));
+        }
+        let spare = gu(n, "available_spare");
+        let spare_thr = gu(n, "available_spare_threshold");
+        if let (Some(s), Some(t)) = (spare, spare_thr)
+            && t > 0
+            && s < t
+        {
+            v.bad.push(format!("spare {s}% below threshold {t}%"));
+        }
+        let media = gu(n, "media_errors").unwrap_or(0);
+        if media > 0 {
+            v.bad.push(format!("media errors {media}"));
+        }
+        let used = gu(n, "percentage_used");
+        match used {
+            Some(u) if u >= 100 => v.bad.push(format!("worn out ({u}% of rated life used)")),
+            Some(u) if u >= 90 => v.warn.push(format!("{u}% of rated life used")),
+            _ => {}
+        }
+        let temp = gn(n, "temperature_c");
+        if let Some(t) = temp
+            && t > 70.0
+        {
+            v.temp.push(format!("hot ({t:.0}C)"));
+        }
+        let wt = gu(n, "warning_temp_time_min").unwrap_or(0);
+        let ct = gu(n, "critical_temp_time_min").unwrap_or(0);
+        if wt > 0 || ct > 0 {
+            v.temp.push(format!(
+                "time over temperature limits (lifetime): {wt} min warning, {ct} min critical"
+            ));
+        }
+        info.push(format!(
+            "temp {}",
+            temp.map_or("?".into(), |t| format!("{t:.0}C"))
+        ));
+        info.push(format!(
+            "{}% used",
+            used.map_or("?".into(), |u| u.to_string())
+        ));
+        info.push(format!(
+            "spare {}% (threshold {}%)",
+            spare.map_or("?".into(), |s| s.to_string()),
+            spare_thr.map_or("?".into(), |s| s.to_string())
+        ));
+        info.push(format!("media errors {media}"));
+        if let Some(h) = gu(n, "power_on_hours") {
+            info.push(format!("{h} h powered on"));
+        }
+        if let Some(u) = gu(n, "unsafe_shutdowns") {
+            info.push(format!("{u} unsafe shutdowns"));
+        }
+        if let Some(e) = gu(n, "error_log_entries") {
+            info.push(format!("{e} error log entries"));
+        }
+        v.status = Some(CheckStatus::Ok);
+    } else if let Some(Value::Array(attrs)) = field(d, "ata") {
+        for a in attrs {
+            let (Some(id), Some(val), Some(thr)) =
+                (gu(a, "id"), gu(a, "value"), gu(a, "threshold"))
+            else {
+                continue;
+            };
+            if (1..=0xFD).contains(&thr) && val <= thr {
+                v.bad.push(format!(
+                    "attribute {id} {} at/below its failure threshold ({val} <= {thr})",
+                    gs(a, "name").unwrap_or_default()
+                ));
+            }
+        }
+        let raw = |id| ata_raw(attrs, id).unwrap_or(0);
+        let (realloc, pending, uncorr) = (raw(5), raw(197), raw(198));
+        if pending > 0 {
+            v.bad.push(format!("{pending} pending sector(s) (197)"));
+        }
+        if uncorr > 0 {
+            v.bad
+                .push(format!("{uncorr} uncorrectable sector(s) (198)"));
+        }
+        if realloc >= 50 {
+            v.bad.push(format!("{realloc} reallocated sectors (5)"));
+        } else if realloc > 0 {
+            v.warn.push(format!("{realloc} reallocated sector(s) (5)"));
+        }
+        for (id, what) in [
+            (187, "reported uncorrectable errors"),
+            (188, "command timeouts"),
+            (196, "reallocation events"),
+        ] {
+            let n = raw(id);
+            if n > 0 {
+                v.warn.push(format!("{n} {what} ({id})"));
+            }
+        }
+        v.crc = raw(199);
+        let temp = ata_raw(attrs, 194)
+            .filter(|t| *t > 0)
+            .or_else(|| ata_raw(attrs, 190).filter(|t| *t > 0));
+        if let Some(t) = temp
+            && t > 55
+        {
+            v.temp.push(format!("hot ({t}C)"));
+        }
+        info.push(format!(
+            "temp {}",
+            temp.map_or("?".into(), |t| format!("{t}C"))
+        ));
+        info.push(format!(
+            "reallocated {realloc}, pending {pending}, uncorrectable {uncorr}"
+        ));
+        if let Some(h) = ata_raw(attrs, 9) {
+            info.push(format!("{h} h powered on"));
+        }
+        if attrs.is_empty() {
+            v.line = format!("{label}: SMART returned no attributes");
+            return v;
+        }
+        v.status = Some(CheckStatus::Ok);
+    } else {
+        let why = gs(d, "error").unwrap_or_else(|| "no SMART data recorded".into());
+        let l = why.to_ascii_lowercase();
+        v.admin = !elevated && (l.contains("denied") || l.contains("administrator"));
+        v.line = format!("{label}: SMART not readable: {}", truncate(&why, 200));
+        return v;
+    }
+    let mut flags: Vec<String> = v.bad.iter().map(|b| b.to_ascii_uppercase()).collect();
+    flags.extend(v.warn.iter().cloned());
+    flags.extend(v.temp.iter().cloned());
+    if v.crc > 0 {
+        flags.push(format!(
+            "{} UltraDMA CRC errors (199): cable/port, not the disk",
+            v.crc
+        ));
+    }
+    let st = if !v.bad.is_empty() {
+        CheckStatus::Bad
+    } else if !v.warn.is_empty() || !v.temp.is_empty() || v.crc > 0 {
+        CheckStatus::Warn
+    } else {
+        CheckStatus::Ok
+    };
+    v.status = Some(st);
+    v.line = format!(
+        "{label}: {}{}",
+        info.join(", "),
+        if flags.is_empty() {
+            String::new()
+        } else {
+            format!("  [{}]", flags.join("; "))
+        }
+    );
+    v
+}
+
+fn smart_verdicts(i: &Inputs) -> Vec<SmartVerdict> {
+    match &i.smart {
+        Ok(rows) => rows
+            .iter()
+            .filter(|d| d.is_object())
+            .map(|d| smart_verdict(d, i.env.elevated || i.env.offline))
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn check_smart(i: &Inputs, _f: &Facts) -> CheckResult {
+    const ID: &str = "storage.smart";
+    let rows = match &i.smart {
+        Ok(r) => r,
+        Err(e) => return CheckResult::unknown(ID, "SMART disk health not available", e.clone()),
+    };
+    let vs = smart_verdicts(i);
+    if rows.is_empty() || vs.is_empty() {
+        return CheckResult::unknown(
+            ID,
+            "SMART: no physical disks found",
+            "smart.json lists no disks",
+        );
+    }
+    let readable = vs.iter().filter(|v| v.status.is_some()).count();
+    let mut r = CheckResult::new(
+        ID,
+        if readable > 0 {
+            CheckStatus::Ok
+        } else {
+            CheckStatus::Unknown
+        },
+        "",
+    );
+    for v in &vs {
+        if let Some(s) = v.status {
+            r.raise(s);
+        }
+        r.needs_admin |= v.admin;
+        r.push(v.line.clone());
+    }
+    let bad: Vec<&str> = vs
+        .iter()
+        .filter(|v| v.status == Some(CheckStatus::Bad))
+        .map(|v| v.label.as_str())
+        .collect();
+    let admin = vs.iter().any(|v| v.admin);
+    r.title = match r.status {
+        CheckStatus::Bad => format!("SMART: disk failing or worn out: {}", bad.join(", ")),
+        CheckStatus::Warn => "SMART: disk warning signs".into(),
+        CheckStatus::Ok => format!(
+            "SMART: {readable} disk(s) healthy{}",
+            if readable < vs.len() {
+                format!(", {} not readable", vs.len() - readable)
+            } else {
+                String::new()
+            }
+        ),
+        CheckStatus::Unknown => {
+            if admin {
+                "SMART not readable (needs admin)".into()
+            } else {
+                "SMART not readable on any disk".into()
+            }
+        }
+    };
+    r
+}
+
 fn check_volumes(i: &Inputs, _f: &Facts) -> CheckResult {
     const ID: &str = "storage.volumes";
     let rows = match i.cim("Win32_Volume") {
@@ -5396,6 +5685,37 @@ impl Rule {
     }
 }
 
+/// Add SMART evidence (system/smart.json) to the storage rule. Returns whether SMART was
+/// readable for at least one disk.
+fn smart_suspect_evidence(i: &Inputs, st: &mut Rule) -> bool {
+    let vs = smart_verdicts(i);
+    let failing: Vec<String> = vs
+        .iter()
+        .filter(|v| v.status == Some(CheckStatus::Bad))
+        .map(|v| format!("{}: {}", v.label, v.bad.join(", ")))
+        .collect();
+    st.add(
+        failing.len(),
+        10,
+        20,
+        format!("SMART failing ({})", failing.join("; ")),
+    );
+    let warned: Vec<String> = vs
+        .iter()
+        .filter(|v| v.status == Some(CheckStatus::Warn) && !v.warn.is_empty())
+        .map(|v| format!("{}: {}", v.label, v.warn.join(", ")))
+        .collect();
+    st.add(
+        warned.len(),
+        3,
+        6,
+        format!("SMART warning signs ({})", warned.join("; ")),
+    );
+    let crc = vs.iter().filter(|v| v.crc > 0).count();
+    st.add(crc, 2, 4, "SATA CRC errors (cable/port)");
+    vs.iter().any(|v| v.status.is_some())
+}
+
 pub fn suspects(i: &Inputs, f: &Facts) -> (Vec<Suspect>, Vec<String>) {
     let codes = f.code_counts();
     let cat_count = |c: Cat, primary_only: bool| -> usize {
@@ -5543,17 +5863,21 @@ pub fn suspects(i: &Inputs, f: &Facts) -> (Vec<Suspect>, Vec<String>) {
         16,
         format!("disk health problem ({})", unhealthy.join(", ")),
     );
-    let uncorr = i
-        .cim_rows("MSFT_StorageReliabilityCounter")
-        .iter()
-        .filter(|c| {
-            gu(c, "ReadErrorsUncorrected")
-                .unwrap_or(0)
-                .saturating_add(gu(c, "WriteErrorsUncorrected").unwrap_or(0))
-                > 0
-        })
-        .count();
-    st.add(uncorr, 8, 16, "disk with uncorrected read/write errors");
+    // SMART read natively is preferred; the CIM counters only count when it read nothing.
+    let smart_read = smart_suspect_evidence(i, &mut st);
+    if !smart_read {
+        let uncorr = i
+            .cim_rows("MSFT_StorageReliabilityCounter")
+            .iter()
+            .filter(|c| {
+                gu(c, "ReadErrorsUncorrected")
+                    .unwrap_or(0)
+                    .saturating_add(gu(c, "WriteErrorsUncorrected").unwrap_or(0))
+                    > 0
+            })
+            .count();
+        st.add(uncorr, 8, 16, "disk with uncorrected read/write errors");
+    }
     let mut srt_files: Vec<String> = Vec::new();
     let mut srt_kinds: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut srt_disk_codes = 0;
@@ -7189,6 +7513,250 @@ mod tests {
             "{:?}",
             s.top_suspects
         );
+    }
+
+    // ---- SMART (system/smart.json) ------------------------------------------------------------
+
+    fn nvme_disk(n: u32, extra: Value) -> Value {
+        let mut h = serde_json::json!({
+            "critical_warning": 0, "critical_warning_bits": [], "temperature_c": 38,
+            "available_spare": 100, "available_spare_threshold": 10, "percentage_used": 3,
+            "data_units_read": 1000, "data_units_written": 2000, "power_cycles": 500,
+            "power_on_hours": 4321, "unsafe_shutdowns": 17, "media_errors": 0,
+            "error_log_entries": 5, "warning_temp_time_min": 0, "critical_temp_time_min": 0
+        });
+        if let (Some(o), Some(e)) = (h.as_object_mut(), extra.as_object()) {
+            for (k, v) in e {
+                o.insert(k.clone(), v.clone());
+            }
+        }
+        serde_json::json!({"disk": format!("PhysicalDrive{n}"), "model": "Samsung SSD 980 1TB",
+            "serial": "S1", "firmware": "1B4Q", "bus": "NVMe", "size_bytes": 1_000_204_886_016u64,
+            "method": "nvme-log", "nvme": h})
+    }
+
+    fn ata_disk(n: u32, attrs: &[(u64, u64, u64, u64)]) -> Value {
+        let a: Vec<Value> = attrs
+            .iter()
+            .map(|&(id, value, threshold, raw)| {
+                serde_json::json!({"id": id, "name": "x", "value": value, "worst": value,
+                    "threshold": threshold, "raw": raw})
+            })
+            .collect();
+        serde_json::json!({"disk": format!("PhysicalDrive{n}"), "model": "WDC WD10EZEX",
+            "serial": "W1", "firmware": "01", "bus": "SATA", "method": "ata-smart", "ata": a})
+    }
+
+    fn healthy_ata() -> Vec<(u64, u64, u64, u64)> {
+        vec![
+            (5, 200, 140, 0),
+            (9, 99, 0, 12_000),
+            (194, 110, 0, 0x0000_2D00_0024),
+            (197, 200, 0, 0),
+            (198, 100, 0, 0),
+            (199, 200, 0, 0),
+        ]
+    }
+
+    fn smart_summary(disks: Vec<Value>, elevated: bool) -> Summary {
+        let mut e = env(false);
+        e.elevated = elevated;
+        let files = vec![(model::SMART_JSON, Value::Array(disks).to_string())];
+        analyze(&load_env(&files, e))
+    }
+
+    #[test]
+    fn smart_ok_with_unreadable_usb() {
+        let usb = serde_json::json!({"disk": "PhysicalDrive2", "model": "USB stick", "serial": "",
+            "firmware": "", "bus": "USB", "method": null,
+            "error": "USB-attached disk: SMART through USB bridges (SAT pass-through) is not read in this version"});
+        let s = smart_summary(
+            vec![nvme_disk(0, Value::Null), ata_disk(1, &healthy_ata()), usb],
+            true,
+        );
+        let c = find(&s, "storage.smart");
+        assert_eq!(c.status, CheckStatus::Ok, "{c:?}");
+        assert!(
+            c.title.contains("2 disk(s) healthy, 1 not readable"),
+            "{c:?}"
+        );
+        assert!(c.evidence[0].contains("4321 h powered on"), "{c:?}");
+        assert!(c.evidence[0].contains("17 unsafe shutdowns"), "{c:?}");
+        assert!(c.evidence[0].contains("5 error log entries"), "{c:?}");
+        assert!(c.evidence[1].contains("temp 36C"), "{c:?}");
+        assert!(
+            c.evidence[2].contains("SMART not readable: USB-attached"),
+            "{c:?}"
+        );
+        assert!(!c.needs_admin);
+        assert!(s.top_suspects.iter().all(|t| !t.title.contains("storage")));
+    }
+
+    #[test]
+    fn smart_warn_signs() {
+        let mut attrs = healthy_ata();
+        attrs[0].3 = 3; // 3 reallocated sectors
+        attrs[5].3 = 12; // CRC errors: cable
+        attrs[2].3 = 58; // 58 C
+        let s = smart_summary(
+            vec![
+                nvme_disk(
+                    0,
+                    serde_json::json!({"percentage_used": 92, "temperature_c": 74,
+                    "warning_temp_time_min": 30}),
+                ),
+                ata_disk(1, &attrs),
+            ],
+            true,
+        );
+        let c = find(&s, "storage.smart");
+        assert_eq!(c.status, CheckStatus::Warn, "{c:?}");
+        let all = c.evidence.join("\n");
+        for want in [
+            "92% of rated life used",
+            "hot (74C)",
+            "30 min warning",
+            "3 reallocated sector(s) (5)",
+            "12 UltraDMA CRC errors (199): cable/port, not the disk",
+            "hot (58C)",
+        ] {
+            assert!(all.contains(want), "missing {want:?} in {all}");
+        }
+        let st = s
+            .top_suspects
+            .iter()
+            .find(|t| t.title.contains("storage"))
+            .expect("storage suspect");
+        assert!(st.evidence.contains("SMART warning signs"), "{st:?}");
+        assert!(st.evidence.contains("SATA CRC errors"), "{st:?}");
+
+        // Temperature lifetime counters alone: WARN in the check, but no storage suspect
+        // (seen on a healthy desktop: a few minutes over the warning temperature).
+        let s = smart_summary(
+            vec![nvme_disk(
+                0,
+                serde_json::json!({"warning_temp_time_min": 4, "critical_temp_time_min": 3}),
+            )],
+            true,
+        );
+        assert_eq!(find(&s, "storage.smart").status, CheckStatus::Warn);
+        assert!(
+            s.top_suspects.iter().all(|t| !t.title.contains("storage")),
+            "{:?}",
+            s.top_suspects
+        );
+    }
+
+    #[test]
+    fn smart_bad_nvme_and_ata() {
+        let mut attrs = healthy_ata();
+        attrs[3].3 = 8; // 8 pending sectors
+        attrs.push((1, 40, 51, 0)); // normalized value below threshold
+        let s = smart_summary(
+            vec![
+                nvme_disk(
+                    0,
+                    serde_json::json!({"critical_warning": 5,
+                        "critical_warning_bits": ["available_spare_low", "reliability_degraded"],
+                        "available_spare": 4, "media_errors": 2}),
+                ),
+                ata_disk(1, &attrs),
+            ],
+            true,
+        );
+        let c = find(&s, "storage.smart");
+        assert_eq!(c.status, CheckStatus::Bad, "{c:?}");
+        assert!(c.title.contains("PhysicalDrive0") && c.title.contains("PhysicalDrive1"));
+        let all = c.evidence.join("\n");
+        for want in [
+            "CRITICAL WARNING 0X05 (AVAILABLE_SPARE_LOW, RELIABILITY_DEGRADED)",
+            "SPARE 4% BELOW THRESHOLD 10%",
+            "MEDIA ERRORS 2",
+            "8 PENDING SECTOR(S) (197)",
+            "ATTRIBUTE 1 X AT/BELOW ITS FAILURE THRESHOLD (40 <= 51)",
+        ] {
+            assert!(all.contains(want), "missing {want:?} in {all}");
+        }
+        let top = &s.top_suspects[0];
+        assert!(top.title.contains("storage"), "{:?}", s.top_suspects);
+        assert!(top.evidence.contains("SMART failing"), "{top:?}");
+        assert_eq!(top.strength, "strong");
+
+        // Worn out NVMe alone is BAD; 5 >= 50 reallocated is BAD.
+        let mut attrs = healthy_ata();
+        attrs[0].3 = 50;
+        let s = smart_summary(
+            vec![
+                nvme_disk(0, serde_json::json!({"percentage_used": 100})),
+                ata_disk(1, &attrs),
+            ],
+            true,
+        );
+        let c = find(&s, "storage.smart");
+        assert_eq!(c.status, CheckStatus::Bad, "{c:?}");
+        assert!(c.evidence[0].contains("WORN OUT"), "{c:?}");
+        assert!(c.evidence[1].contains("50 REALLOCATED SECTORS"), "{c:?}");
+    }
+
+    #[test]
+    fn smart_prefers_smart_over_cim_in_suspects() {
+        // CIM says uncorrected errors, SMART (readable) says healthy: no CIM evidence scored.
+        let mut e = env(false);
+        e.elevated = true;
+        let files = vec![
+            (
+                model::SMART_JSON,
+                Value::Array(vec![nvme_disk(0, Value::Null)]).to_string(),
+            ),
+            (
+                "system/cim/MSFT_StorageReliabilityCounter.json",
+                r#"[{"ReadErrorsUncorrected": 3, "WriteErrorsUncorrected": 0, "Temperature": 40}]"#
+                    .to_string(),
+            ),
+        ];
+        let s = analyze(&load_env(&files, e));
+        // The CIM check itself is kept.
+        assert_eq!(find(&s, "storage.reliability").status, CheckStatus::Bad);
+        assert!(
+            s.top_suspects
+                .iter()
+                .all(|t| !t.evidence.contains("uncorrected read/write")),
+            "{:?}",
+            s.top_suspects
+        );
+    }
+
+    #[test]
+    fn smart_unreadable() {
+        let denied = |n: u32| {
+            serde_json::json!({"disk": format!("PhysicalDrive{n}"), "model": "Disk", "serial": "",
+                "firmware": "", "bus": "NVMe", "method": null,
+                "error": "access denied: reading SMART needs administrator rights (Access is denied. (0x80070005))"})
+        };
+        let s = smart_summary(vec![denied(0), denied(1)], false);
+        let c = find(&s, "storage.smart");
+        assert_eq!(c.status, CheckStatus::Unknown, "{c:?}");
+        assert!(c.needs_admin);
+        assert!(c.title.contains("needs admin"), "{c:?}");
+        assert!(c.evidence[0].contains("SMART not readable: access denied"));
+        // Elevated but unsupported: unknown, not admin-limited.
+        let raid = serde_json::json!({"disk": "PhysicalDrive0", "model": "Intel Raid 0 Volume",
+            "serial": "", "firmware": "", "bus": "RAID", "method": null,
+            "error": "behind a RAID / Intel RST controller: the driver does not pass SMART through (x)"});
+        let c = find(&smart_summary(vec![raid], true), "storage.smart").clone();
+        assert_eq!(c.status, CheckStatus::Unknown);
+        assert!(!c.needs_admin);
+        // Missing / empty / malformed file.
+        let s = analyze(&load(&[], false));
+        let c = find(&s, "storage.smart");
+        assert_eq!(c.status, CheckStatus::Unknown);
+        assert!(c.evidence[0].contains("not collected"), "{c:?}");
+        assert_eq!(
+            find(&smart_summary(vec![], true), "storage.smart").status,
+            CheckStatus::Unknown
+        );
+        let s = analyze(&load(&[(model::SMART_JSON, "{not json".into())], false));
+        assert_eq!(find(&s, "storage.smart").status, CheckStatus::Unknown);
     }
 
     // ---- unit pieces ----------------------------------------------------------------------------

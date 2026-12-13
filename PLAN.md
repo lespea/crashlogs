@@ -131,6 +131,9 @@ system/
   systeminfo.txt, msinfo32.nfo, dxdiag.txt, driverquery.csv, pnputil_*.txt,
   tasklist.txt, services.json, installed_programs.json, hotfixes.json,
   bcdedit.txt, verifier.txt, powercfg_*.txt|html, ipconfig.txt, env.txt
+  smart.json                native SMART per \\.\PhysicalDriveN (live + offline, smart.rs):
+                            NVMe health log 0x02 / ATA SMART attributes+thresholds; USB,
+                            RAID/RST, virtual disks get "error" with the reason
   cim/<Class>.json          BIOS, BaseBoard, Processor, PhysicalMemory, VideoController,
                             DiskDrive, PhysicalDisk, StorageReliabilityCounter, Volume,
                             PnPEntity (problem devices), ReliabilityRecords, OperatingSystem,
@@ -202,8 +205,16 @@ Each check prints `OK / WARN / BAD / UNKNOWN` plus one or two lines of evidence:
 - **Dump readiness:** `CrashDumpEnabled`, `AutoReboot`, pagefile on the system drive and big
   enough for the configured dump type, free space on C:, volmgr 161 ⇒ "dumps are failing to
   write". If dumps are disabled, say how to turn small memory dumps on.
-- **Storage health:** PhysicalDisk HealthStatus/OperationalStatus, reliability counters
-  (temperature, wear, read/write errors uncorrected), free space per volume.
+- **Storage health:** PhysicalDisk HealthStatus/OperationalStatus, native SMART
+  (`storage.smart`, from `system/smart.json`), reliability counters (temperature, wear,
+  read/write errors uncorrected), free space per volume. SMART: NVMe BAD on critical warning
+  (bits named), spare below threshold, media errors, >= 100% used; WARN on >= 90% used,
+  > 70C, time over warning/critical temperature. SATA BAD on a normalized value at/below its
+  non-zero threshold, 197 or 198 > 0, 5 >= 50; WARN on 5/187/188/196 > 0, 199 > 0 ("cable/port,
+  not the disk"), temperature (194/190) > 55C. Unreadable disks are `[??]` lines (access
+  denied ⇒ needs admin). TOP SUSPECTS uses SMART (failing / media warnings / CRC) instead of
+  the CIM uncorrected-error counters when SMART was readable; temperature-only warnings don't
+  score.
 - **Memory config:** module count/mixing (different part numbers/speeds), ConfiguredClockSpeed
   vs Speed ⇒ XMP/EXPO overclock hint.
 - **Drivers:** devices with a problem code; non-Microsoft kernel drivers sorted by date, flagging
@@ -224,6 +235,7 @@ src/collectors/eventlog.rs   EvtExportLog + key events
 src/collectors/files.rs      dumps, WER, LiveKernelReports, setupapi/CBS/dism logs
 src/collectors/sysinfo.rs    commands, CIM queries, registry exports (live + offline hives)
 src/collectors/boot.rs       Srt logs, bcdedit, reagentc, ntbtlog, Panther
+src/collectors/smart.rs      native SMART / NVMe health per physical disk (IOCTLs)
 src/target.rs                Live vs Offline{root}, WinPE detection, drive scan
 src/analysis.rs              checks → SUMMARY.txt / summary.json (pure functions, unit-tested)
 ```

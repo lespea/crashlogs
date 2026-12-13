@@ -4,6 +4,7 @@
 pub mod boot;
 pub mod eventlog;
 pub mod files;
+pub mod smart;
 pub mod sysinfo;
 
 use crate::runner::Collector;
@@ -14,6 +15,7 @@ pub fn all() -> Vec<Box<dyn Collector>> {
     v.extend(boot::collectors());
     v.extend(eventlog::collectors());
     v.extend(files::collectors());
+    v.extend(smart::collectors());
     v.extend(sysinfo::collectors());
     v
 }
