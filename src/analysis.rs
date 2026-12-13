@@ -669,6 +669,7 @@ pub struct Inputs {
     pub hotfixes: In<Vec<Value>>,
     pub verifier: In<String>,
     pub bcdedit: In<String>,
+    pub disk_scan: In<String>,
     pub reagentc: In<String>,
     pub reagent_xml: In<String>,
     pub device_installs: In<Vec<Change>>,
@@ -837,6 +838,7 @@ impl Inputs {
             hotfixes: ld.array(model::HOTFIXES_JSON, false),
             verifier: ld.text(model::VERIFIER_TXT, true),
             bcdedit: ld.text(model::BCDEDIT_ENUM_ALL_TXT, false),
+            disk_scan: ld.text(model::CHKDSK_SCAN_TXT, false),
             reagentc: ld.text(model::REAGENTC_INFO_TXT, false),
             reagent_xml: ld.text(REAGENT_XML, false),
             device_installs,
@@ -1984,6 +1986,7 @@ pub fn analyze(i: &Inputs) -> Summary {
                 ("boot.hives_bootstat", check_bootstat),
                 ("boot.winre_bcd", check_winre_bcd),
                 ("boot.chkdsk", check_boot_chkdsk),
+                ("boot.disk_scan", check_disk_scan),
             ],
         ),
         (
@@ -2686,6 +2689,72 @@ pub fn reagent_xml_enabled(x: &str) -> Option<bool> {
         let id = id.trim();
         !id.is_empty() && id != "{00000000-0000-0000-0000-000000000000}"
     })
+}
+
+/// The read-only disk check (`fsutil dirty query`, `fsutil repair state`, plain `chkdsk X:`).
+fn check_disk_scan(i: &Inputs, _f: &Facts) -> CheckResult {
+    const ID: &str = "boot.disk_scan";
+    let text = match &i.disk_scan {
+        Ok(t) => t,
+        Err(e) => {
+            return CheckResult::unknown(ID, "Read-only disk check not run (--lite?)", e.clone());
+        }
+    };
+    let low = text.to_ascii_lowercase();
+    let mut r = CheckResult::new(ID, CheckStatus::Ok, "");
+    let mut parts: Vec<String> = Vec::new();
+    if low.contains("is dirty") && !low.contains("is not dirty") {
+        r.raise(CheckStatus::Warn);
+        r.push("fsutil: the volume is marked DIRTY (chkdsk will run at next boot)");
+        parts.push("volume dirty".into());
+    }
+    let chk = low.find("chkdsk").map_or(low.as_str(), |p| &low[p..]);
+    if let Some(k) = bad_sector_kb(chk).filter(|k| *k > 0) {
+        r.raise(CheckStatus::Bad);
+        r.push(format!("chkdsk: {k} KB in BAD SECTORS (failing disk)"));
+        parts.push(format!("{k} KB bad sectors"));
+    }
+    let clean = chk.contains("found no problems");
+    let problems = !clean
+        && [
+            "found problems",
+            "errors found",
+            "run chkdsk with the /f",
+            "corrupt",
+        ]
+        .iter()
+        .any(|k| chk.contains(k));
+    if problems {
+        r.raise(CheckStatus::Bad);
+        r.push("chkdsk found file system problems (repair with `chkdsk C: /f` at next boot)");
+        parts.push("file system errors".into());
+    }
+    if low.contains("access denied") || low.contains("access is denied") {
+        r.needs_admin = true;
+        if !clean && !problems {
+            r.raise(CheckStatus::Unknown);
+            parts.push("not checked (needs admin)".into());
+        }
+    } else if !clean && !problems && parts.is_empty() {
+        r.raise(CheckStatus::Unknown);
+        parts.push("result not recognised (non-English Windows?)".into());
+    }
+    for line in text.lines() {
+        let l = line.trim();
+        let ll = l.to_ascii_lowercase();
+        if l.starts_with("=====")
+            || ll.contains("found no problems")
+            || ll.contains("found problems")
+        {
+            r.push(l.to_string());
+        }
+    }
+    r.title = if parts.is_empty() {
+        "Read-only disk check (chkdsk): no file system problems".into()
+    } else {
+        format!("Read-only disk check (chkdsk): {}", parts.join(", "))
+    };
+    r
 }
 
 fn check_boot_chkdsk(i: &Inputs, f: &Facts) -> CheckResult {
@@ -6492,6 +6561,31 @@ mod tests {
         assert_eq!(
             check_bootstat(&i, &Facts::default()).status,
             CheckStatus::Bad
+        );
+    }
+
+    #[test]
+    fn disk_scan_result() {
+        let run = |s: &str| {
+            let i = load(&[(model::CHKDSK_SCAN_TXT, s.to_string())], false);
+            check_disk_scan(&i, &Facts::default()).status
+        };
+        let ok = "===== fsutil dirty query C: =====\nVolume - C: is NOT Dirty\n===== chkdsk C: =====\n\
+                  Windows has scanned the file system and found no problems.\n   0 KB in bad sectors.\n";
+        assert_eq!(run(ok), CheckStatus::Ok);
+        let bad = "===== chkdsk C: =====\nWindows has scanned the file system and found problems.\n\
+                   Run CHKDSK with the /F (fix) option to correct these.\n   12 KB in bad sectors.\n";
+        assert_eq!(run(bad), CheckStatus::Bad);
+        let dirty = "Volume - C: is Dirty\n===== chkdsk C: =====\nfound no problems\n";
+        assert_eq!(run(dirty), CheckStatus::Warn);
+        assert_eq!(
+            run("===== chkdsk C: =====\nDas Dateisystem ist in Ordnung\n"),
+            CheckStatus::Unknown
+        );
+        let i = load(&[], false);
+        assert_eq!(
+            check_disk_scan(&i, &Facts::default()).status,
+            CheckStatus::Unknown
         );
     }
 

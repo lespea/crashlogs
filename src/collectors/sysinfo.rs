@@ -455,13 +455,20 @@ fn run_report_tool(
     switch: &str,
     rel: &str,
     timeout: Duration,
+    hidden: bool,
 ) -> Result<CollectorReport> {
     let mut r = CollectorReport::default();
     let path = ctx.path(rel)?;
     let _ = fs::remove_file(&path);
     let t0 = Instant::now();
     let args = [OsStr::new(switch), path.as_os_str()];
-    match ctx.run_cmd(program, program, &args, timeout) {
+    // msinfo32 shows a progress window; dxdiag /t shows none and fails on a hidden desktop.
+    let run = if hidden {
+        ctx.run_gui_hidden(program, program, &args, timeout)
+    } else {
+        ctx.run_cmd(program, program, &args, timeout)
+    };
+    match run {
         Err(e) => {
             r.note(format!("{program} not available: {e:#}"));
             return Ok(r);
@@ -517,6 +524,7 @@ impl Collector for Msinfo32 {
             "/nfo",
             MSINFO32_NFO,
             Duration::from_secs(300),
+            true,
         )
     }
 }
@@ -541,7 +549,14 @@ impl Collector for Dxdiag {
         true
     }
     fn run(&self, ctx: &Ctx) -> Result<CollectorReport> {
-        run_report_tool(ctx, "dxdiag", "/t", DXDIAG_TXT, Duration::from_secs(150))
+        run_report_tool(
+            ctx,
+            "dxdiag",
+            "/t",
+            DXDIAG_TXT,
+            Duration::from_secs(150),
+            false,
+        )
     }
 }
 

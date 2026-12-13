@@ -16,6 +16,7 @@ use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Deref;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
@@ -579,6 +580,123 @@ impl Ctx {
         let mut cmd = Command::new(exe);
         cmd.args(args);
         self.run_command(name, cmd, timeout)
+    }
+
+    /// Run a GUI tool (msinfo32, dxdiag) on an invisible desktop so no window appears (and
+    /// nobody can close it by accident). No output is captured. Falls back to [`Ctx::run_cmd`]
+    /// (visible window) if the hidden desktop cannot be created.
+    pub fn run_gui_hidden(
+        &self,
+        name: &str,
+        program: &str,
+        args: &[&OsStr],
+        timeout: Duration,
+    ) -> Result<CmdOutput> {
+        if self.is_cancelled() {
+            bail!("{name}: not started, run is shutting down");
+        }
+        let exe = self.try_tool(program).with_context(|| name.to_string())?;
+        let Some(desktop) = hidden_desktop() else {
+            self.log(format!("{name}: no hidden desktop, running visibly"));
+            return self.run_cmd(name, program, args, timeout);
+        };
+        let mut cmdline: Vec<u16> = Vec::new();
+        for (i, a) in std::iter::once(exe.as_os_str())
+            .chain(args.iter().copied())
+            .enumerate()
+        {
+            if i > 0 {
+                cmdline.push(u16::from(b' '));
+            }
+            cmdline.push(u16::from(b'"'));
+            cmdline.extend(a.encode_wide());
+            cmdline.push(u16::from(b'"'));
+        }
+        cmdline.push(0);
+        self.log(format!(
+            "run {name} on a hidden desktop: {} (timeout {}s)",
+            String::from_utf16_lossy(&cmdline[..cmdline.len() - 1]),
+            timeout.as_secs()
+        ));
+        let start = Instant::now();
+        let mut desk: Vec<u16> = desktop.encode_utf16().chain([0]).collect();
+        let exe_w: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+        let (status, timed_out) = {
+            use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+            use windows::Win32::System::Threading::{
+                CREATE_SUSPENDED, CreateProcessW, GetExitCodeProcess, PROCESS_INFORMATION,
+                ResumeThread, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+            };
+            use windows::core::{PCWSTR, PWSTR};
+            let si = STARTUPINFOW {
+                cb: size_of::<STARTUPINFOW>() as u32,
+                lpDesktop: PWSTR(desk.as_mut_ptr()),
+                ..Default::default()
+            };
+            let mut pi = PROCESS_INFORMATION::default();
+            // SAFETY: all buffers are NUL-terminated and outlive the calls; handles from
+            // CreateProcessW are closed below.
+            unsafe {
+                CreateProcessW(
+                    PCWSTR(exe_w.as_ptr()),
+                    Some(PWSTR(cmdline.as_mut_ptr())),
+                    None,
+                    None,
+                    false,
+                    CREATE_SUSPENDED,
+                    None,
+                    PCWSTR::null(),
+                    &si,
+                    &mut pi,
+                )
+                .with_context(|| format!("{name}: failed to start {}", exe.display()))?;
+                let job = Job::for_handle(pi.hProcess);
+                ResumeThread(pi.hThread);
+                let mut timed_out = false;
+                loop {
+                    if WaitForSingleObject(pi.hProcess, 100) == WAIT_OBJECT_0 {
+                        break;
+                    }
+                    if start.elapsed() >= timeout || self.is_cancelled() {
+                        timed_out = true;
+                        match &job {
+                            Some(j) => j.terminate(),
+                            None => {
+                                let _ = TerminateProcess(pi.hProcess, 1);
+                            }
+                        }
+                        WaitForSingleObject(pi.hProcess, 5000);
+                        break;
+                    }
+                }
+                let mut code = 0u32;
+                let status = GetExitCodeProcess(pi.hProcess, &mut code)
+                    .ok()
+                    .map(|_| code as i32);
+                drop(job);
+                let _ = CloseHandle(pi.hThread);
+                let _ = CloseHandle(pi.hProcess);
+                (status, timed_out)
+            }
+        };
+        let output = CmdOutput {
+            status,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out,
+            duration: start.elapsed(),
+        };
+        self.log(format!(
+            "{name}: exit {:?}{} after {:.1}s (hidden desktop)",
+            output.status,
+            if timed_out {
+                " (TIMED OUT, killed)"
+            } else {
+                ""
+            },
+            output.duration.as_secs_f64()
+        ));
+        Ok(output)
     }
 
     /// [`Ctx::run_cmd`] for a prepared `Command` (e.g. one using `raw_arg` or `current_dir`).
@@ -1398,6 +1516,50 @@ pub fn enable_privilege(name: &str) -> Result<()> {
     }
 }
 
+/// `"<window station>\<desktop>"` of a desktop that is never shown, created once per process
+/// and kept open until exit (a desktop object lives as long as a handle to it). `None` if it
+/// cannot be created (e.g. a service session); callers then run tools visibly.
+fn hidden_desktop() -> Option<&'static str> {
+    static DESK: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    DESK.get_or_init(|| {
+        use windows::Win32::Foundation::GENERIC_ALL;
+        use windows::Win32::System::StationsAndDesktops::{
+            CreateDesktopW, DESKTOP_CONTROL_FLAGS, GetProcessWindowStation,
+            GetUserObjectInformationW, UOI_NAME,
+        };
+        use windows::core::{HSTRING, PCWSTR};
+        let name = format!("crashlogs-hidden-{}", std::process::id());
+        // SAFETY: plain Win32 calls with valid, NUL-terminated buffers; the desktop handle is
+        // deliberately leaked so the desktop lives until the process exits.
+        unsafe {
+            let station = GetProcessWindowStation().ok()?;
+            let mut buf = [0u16; 256];
+            let mut needed = 0u32;
+            GetUserObjectInformationW(
+                windows::Win32::Foundation::HANDLE(station.0),
+                UOI_NAME,
+                Some(buf.as_mut_ptr().cast()),
+                (buf.len() * 2) as u32,
+                Some(&mut needed),
+            )
+            .ok()?;
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let station_name = String::from_utf16_lossy(&buf[..len]);
+            let _desk = CreateDesktopW(
+                &HSTRING::from(name.as_str()),
+                PCWSTR::null(),
+                None,
+                DESKTOP_CONTROL_FLAGS(0),
+                GENERIC_ALL.0,
+                None,
+            )
+            .ok()?;
+            Some(format!("{station_name}\\{name}"))
+        }
+    })
+    .as_deref()
+}
+
 /// Job object that kills the whole process tree when terminated or dropped.
 struct Job(windows::Win32::Foundation::HANDLE);
 
@@ -1407,14 +1569,18 @@ unsafe impl Send for Job {}
 impl Job {
     /// Best effort: `None` if job objects are unavailable (the child is then killed alone).
     fn for_child(child: &Child) -> Option<Job> {
-        use windows::Win32::Foundation::HANDLE;
+        Self::for_handle(windows::Win32::Foundation::HANDLE(child.as_raw_handle()))
+    }
+
+    /// [`Job::for_child`] for a raw process handle (valid for the duration of the call).
+    fn for_handle(process: windows::Win32::Foundation::HANDLE) -> Option<Job> {
         use windows::Win32::System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
             SetInformationJobObject,
         };
         use windows::core::PCWSTR;
-        // SAFETY: the info struct outlives the call; the child handle is valid while `child` lives.
+        // SAFETY: the info struct outlives the call; the process handle is valid per contract.
         unsafe {
             let job = Job(CreateJobObjectW(None, PCWSTR::null()).ok()?);
             let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -1426,7 +1592,7 @@ impl Job {
                 size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             )
             .ok()?;
-            AssignProcessToJobObject(job.0, HANDLE(child.as_raw_handle())).ok()?;
+            AssignProcessToJobObject(job.0, process).ok()?;
             Some(job)
         }
     }

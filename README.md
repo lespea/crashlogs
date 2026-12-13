@@ -7,7 +7,7 @@ keeps crashing. It only reads from your PC: it doesn't change any settings or fi
 
 1. Double-click `crashlogs.exe`.
 2. Click **Yes** when Windows asks for administrator permission.
-3. Wait while it works: usually 5–15 minutes, longer on a slow disk. A black window shows its
+3. Wait while it works: usually 2–5 minutes, longer on a slow disk. A black window shows its
    progress. Leave it running.
 4. When it finishes, it prints `DONE. Please send this file:` and opens the folder with the file
    selected. The file is named like `crashlogs-<PC name>-<date>.tar.zst` and is saved next to
