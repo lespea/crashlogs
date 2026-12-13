@@ -443,8 +443,11 @@ pub struct Plan {
     /// Logical CPUs for the per-core phase, in order.
     pub cpus: Vec<(u16, u8)>,
     pub inject: Option<Inject>,
-    /// Print progress to the console.
-    pub console: bool,
+    /// Report progress through [`crate::ui`] (console status line or the window).
+    pub progress: bool,
+    /// Set to stop the test early (the window's "Skip test" / close button,
+    /// [`request_cancel`]): the result is then CANCELLED (unless errors were found).
+    pub cancel: Arc<AtomicBool>,
 }
 
 impl Plan {
@@ -473,7 +476,8 @@ impl Plan {
             mixed_buf_bytes: mixed_buf,
             cpus,
             inject: Inject::from_env(),
-            console: true,
+            progress: true,
+            cancel: Arc::default(),
         }
     }
 
@@ -545,12 +549,16 @@ pub struct PhaseOutcome {
     pub cpu_errors: BTreeMap<u32, u64>,
     /// Set when the phase was stopped early (thermal).
     pub aborted: Option<String>,
+    /// Stopped early by the person running the test.
+    pub cancelled: bool,
 }
 
 impl PhaseOutcome {
     fn status(&self) -> &'static str {
         if self.errors > 0 {
             "FAIL"
+        } else if self.cancelled {
+            "CANCELLED"
         } else if self.aborted.is_some() {
             "ABORTED"
         } else {
@@ -729,6 +737,14 @@ static CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// FINISHED line so the next run doesn't mistake it for a crash. A real crash (BSOD, freeze,
 /// power loss) never gets here, so it still leaves the file without FINISHED.
 unsafe extern "system" fn on_console_close(_ctrl: u32) -> windows::core::BOOL {
+    mark_cancelled("window closed or Ctrl+C");
+    // Not handled: let Windows end the process as usual.
+    windows::core::BOOL(0)
+}
+
+/// Append `FINISHED <now> RESULT: CANCELLED (<why>)` to the running test's file (once) and
+/// stop all further writes to it: the process is about to be ended from outside.
+fn mark_cancelled(why: &str) {
     let path = ACTIVE_LOG
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -737,15 +753,37 @@ unsafe extern "system" fn on_console_close(_ctrl: u32) -> windows::core::BOOL {
         && !CANCELLED.swap(true, std::sync::atomic::Ordering::SeqCst)
         && let Ok(mut f) = OpenOptions::new().append(true).open(&p)
     {
-        let _ = writeln!(
-            f,
-            "FINISHED {} RESULT: CANCELLED (window closed or Ctrl+C)",
-            Timestamp::now()
-        );
+        let _ = writeln!(f, "FINISHED {} RESULT: CANCELLED ({why})", Timestamp::now());
         let _ = f.sync_all();
     }
-    // Not handled: let Windows end the process as usual.
-    windows::core::BOOL(0)
+}
+
+/// Logoff/shutdown while the window is up (WM_ENDSESSION): like closing the console.
+pub fn session_ending() {
+    mark_cancelled("logoff or shutdown");
+}
+
+/// Cancel flag of the test that is running now (see [`request_cancel`]).
+static ACTIVE_CANCEL: std::sync::Mutex<Option<Arc<AtomicBool>>> = std::sync::Mutex::new(None);
+
+/// Stop the running stability test gracefully (the window's "Skip test" button or close
+/// box): the workers stop, the phase is logged as CANCELLED and the file ends with
+/// `FINISHED <t> RESULT: CANCELLED (skipped by user)` (or FAIL if errors were already
+/// found). No-op when no test is running.
+pub fn request_cancel() {
+    if let Some(c) = ACTIVE_CANCEL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+    {
+        c.store(true, Ordering::SeqCst);
+    }
+}
+
+fn set_active_cancel(c: Option<&Arc<AtomicBool>>) {
+    *ACTIVE_CANCEL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = c.cloned();
 }
 
 /// Mark `log` as the running test's file (None = test over) and install the handler once.
@@ -1542,7 +1580,9 @@ fn run_phase(
     planned: Duration,
     step: (usize, usize),
     inject: bool,
-    console: bool,
+    report: bool,
+    cancel: &AtomicBool,
+    later: Duration,
     log: &mut StressLog,
     mon: &dyn Monitor,
     safety: &mut Safety,
@@ -1560,6 +1600,7 @@ fn run_phase(
     let mut last_print = Instant::now() - Duration::from_secs(1);
     let mut last_check = Instant::now() - Duration::from_secs(1);
     let mut aborted = None;
+    let mut cancelled = false;
     loop {
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(m) => {
@@ -1575,6 +1616,10 @@ fn run_phase(
         if now >= deadline {
             break;
         }
+        if cancel.load(Ordering::SeqCst) {
+            cancelled = true;
+            break;
+        }
         if now.duration_since(last_check) >= Duration::from_secs(1) {
             last_check = now;
             if safety.check(mon) {
@@ -1582,20 +1627,19 @@ fn run_phase(
                 break;
             }
         }
-        if console && now.duration_since(last_print) >= Duration::from_millis(500) {
+        if report && now.duration_since(last_print) >= Duration::from_millis(500) {
             last_print = now;
-            let left = deadline.saturating_duration_since(now).as_secs();
-            let errors = ctl.errors.load(Ordering::Relaxed);
-            let line = format!(
-                "  [{}/{}] {:<16} {:>2}:{:02} left  {}  errors: {errors}",
-                step.0,
-                step.1,
-                phase.title(),
-                left / 60,
-                left % 60,
-                progress(&ctl, now.duration_since(start)),
-            );
-            out!("\r{line:<100}");
+            let left = deadline.saturating_duration_since(now);
+            crate::ui::emit(crate::ui::UiEvent::StressProgress {
+                step: step.0,
+                steps: step.1,
+                phase: phase.title().to_string(),
+                phase_left: left.as_secs(),
+                phase_total: planned.as_secs(),
+                total_left: (left + later).as_secs(),
+                detail: progress(&ctl, now.duration_since(start)),
+                errors: ctl.errors.load(Ordering::Relaxed),
+            });
         }
     }
     ctl.stop.store(true, Ordering::Relaxed);
@@ -1612,9 +1656,6 @@ fn run_phase(
         }
     }
     recorded.extend(rx.try_iter());
-    if console {
-        out!("\r{:<100}\r", "");
-    }
     PhaseOutcome {
         phase,
         planned,
@@ -1626,6 +1667,7 @@ fn run_phase(
         notes,
         cpu_errors,
         aborted,
+        cancelled,
     }
 }
 
@@ -1635,6 +1677,8 @@ pub struct Outcome {
     pub phases: Vec<PhaseOutcome>,
     pub thermal_abort: Option<String>,
     pub throttling: Option<String>,
+    /// Stopped early through [`Plan::cancel`].
+    pub cancelled: bool,
 }
 
 /// Run the three phases (writing START/ERROR/NOTE/END lines to `log` as they happen).
@@ -1651,11 +1695,17 @@ pub fn run_plan(plan: &Plan, log: &mut StressLog, mon: &dyn Monitor) -> Outcome 
     .filter(|(_, d)| !d.is_zero())
     .collect();
     let count = steps.len();
+    let durations: Vec<Duration> = steps.iter().map(|s| s.1).collect();
     for (n, (phase, dur)) in steps.into_iter().enumerate() {
         if safety.thermal_abort.is_some() {
             log.line(format!("NOTE {}: skipped (thermal abort)", phase.name()));
             continue;
         }
+        if plan.cancel.load(Ordering::SeqCst) {
+            log.line(format!("NOTE {}: skipped by user", phase.name()));
+            continue;
+        }
+        let later: Duration = durations[n + 1..].iter().sum();
         log.line(format!("PHASE {} START {}", phase.name(), now_utc()));
         let inject = plan.inject.is_some_and(|i| i.phase() == phase);
         let spawner: Spawner<'_> = match phase {
@@ -1755,7 +1805,9 @@ pub fn run_plan(plan: &Plan, log: &mut StressLog, mon: &dyn Monitor) -> Outcome 
             dur,
             (n + 1, count),
             inject,
-            plan.console,
+            plan.progress,
+            &plan.cancel,
+            later,
             log,
             mon,
             &mut safety,
@@ -1780,17 +1832,18 @@ pub fn run_plan(plan: &Plan, log: &mut StressLog, mon: &dyn Monitor) -> Outcome 
         }
         lines.push(o.end_line());
         log.lines(&lines);
-        if plan.console {
-            outln!(
-                "  [{}/{}] {}: {}",
-                n + 1,
-                count,
-                phase.title(),
-                o.end_line()
+        if plan.progress {
+            crate::ui::emit(crate::ui::UiEvent::StressPhaseDone {
+                step: n + 1,
+                steps: count,
+                phase: phase.title().to_string(),
+                summary: o
+                    .end_line()
                     .trim_start_matches("PHASE ")
                     .trim_start_matches(phase.name())
                     .trim_start_matches(" END ")
-            );
+                    .to_string(),
+            });
         }
         phases.push(o);
     }
@@ -1798,6 +1851,7 @@ pub fn run_plan(plan: &Plan, log: &mut StressLog, mon: &dyn Monitor) -> Outcome 
         phases,
         thermal_abort: safety.thermal_abort,
         throttling: safety.throttling,
+        cancelled: plan.cancel.load(Ordering::SeqCst),
     }
 }
 
@@ -1942,71 +1996,87 @@ fn execute(plan: &Plan, log: &mut StressLog, archive: Option<&Path>) -> Judgemen
         log.line(sensor_line(&s.stop()));
     }
     let _ = std::fs::remove_file(&csv);
-    if plan.console {
-        out!("  Checking the Windows hardware error log...");
+    if plan.progress {
+        crate::ui::emit(crate::ui::UiEvent::StressChecking(true));
     }
-    thread::sleep(WHEA_SETTLE);
+    if !outcome.cancelled {
+        thread::sleep(WHEA_SETTLE);
+    }
     let during = whea_count(Some(started));
-    if plan.console {
-        out!("\r{:<60}\r", "");
+    if plan.progress {
+        crate::ui::emit(crate::ui::UiEvent::StressChecking(false));
     }
     let mut lines = Vec::new();
     if let Some(t) = &outcome.throttling {
         lines.push(format!("THROTTLING {t}"));
     }
     lines.push(whea_line(&during));
-    let j = judge(
+    let mut j = judge(
         &outcome.phases,
         during.as_ref().ok(),
         outcome.thermal_abort.as_deref(),
         &plan.label,
     );
+    // Skipped by the person: no result, unless errors were already found (those stand).
+    let mut finished = j.result.to_string();
+    if outcome.cancelled && j.result == "PASS" {
+        let secs = Timestamp::now().duration_since(started).as_secs().max(0);
+        j = Judgement {
+            result: "CANCELLED",
+            cause: Cause::None,
+            verdict: format!(
+                "Stability test skipped by the user after {}:{:02} of {}: no result",
+                secs / 60,
+                secs % 60,
+                plan.label
+            ),
+        };
+        finished = "CANCELLED (skipped by user)".into();
+    }
     lines.push(format!("CAUSE {}", j.cause.name()));
     lines.push(format!("VERDICT {}", j.verdict));
-    lines.push(format!("FINISHED {} RESULT: {}", now_utc(), j.result));
+    lines.push(format!("FINISHED {} RESULT: {finished}", now_utc()));
     log.lines(&lines);
     set_active_log(None);
     j
 }
 
-fn intro(minutes: u32, log: &StressLog) {
-    outln!();
-    outln!("Now running a {minutes}-minute stability test (CPU and memory).");
-    outln!("The PC may get loud/hot. If the PC crashes or freezes during this test, that is");
-    outln!("useful evidence: restart it and run crashlogs.exe again.");
-    outln!("You can close this window to skip it.");
-    if let Some(p) = log.path() {
-        outln!("Test log: {}", p.display());
-    }
-    if let Some(e) = &log.write_error {
-        outln!("WARNING: cannot write the test log ({e}); the test runs anyway.");
-    }
-    outln!();
+/// The test's phases as (title, seconds) for the UI.
+fn phase_list(plan: &Plan) -> Vec<(String, u64)> {
+    [
+        (Phase::Memory, plan.memory),
+        (Phase::Mixed, plan.mixed),
+        (Phase::Core, plan.core),
+    ]
+    .into_iter()
+    .filter(|(_, d)| !d.is_zero())
+    .map(|(p, d)| (p.title().to_string(), d.as_secs()))
+    .collect()
+}
+
+fn intro(minutes: u32, log: &StressLog, plan: &Plan) {
+    crate::ui::emit(crate::ui::UiEvent::StressPlanned {
+        minutes,
+        log: log.path().map(Path::to_path_buf),
+        log_error: log.write_error.clone(),
+        phases: phase_list(plan),
+    });
 }
 
 fn result_box(j: &Judgement, send: &[PathBuf]) {
-    let line = "#".repeat(72);
-    outln!("\n{line}\n#");
-    outln!("#   STABILITY TEST: {}", j.result);
-    outln!("#   {}", j.verdict);
-    outln!("#");
-    if !send.is_empty() {
-        outln!(
-            "#   Please send {}:",
-            if send.len() > 1 {
-                "ALL of these files"
-            } else {
-                "this file"
-            }
-        );
-        for p in send {
-            outln!("#   {}", p.display());
-        }
-        outln!("#");
-    }
-    outln!("{line}");
+    crate::ui::emit(crate::ui::UiEvent::StressDone {
+        result: j.result.to_string(),
+        verdict: j.verdict.clone(),
+        files: send.to_vec(),
+    });
 }
 
+fn skipped(console: &[&str], why: &str) {
+    for l in console {
+        outln!("{l}");
+    }
+    crate::ui::emit(crate::ui::UiEvent::StressSkipped(why.to_string()));
+}
 /// Output dirs for the stress file: `first`, then the default output locations.
 fn dirs_with_fallbacks(first: Option<PathBuf>, det: &Detection) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = first.into_iter().collect();
@@ -2018,32 +2088,60 @@ fn dirs_with_fallbacks(first: Option<PathBuf>, det: &Detection) -> Vec<PathBuf> 
     dirs
 }
 
-/// main.rs, after "DONE": run the test unless skipped (--lite, offline/WinRE,
-/// --stress-minutes 0, on battery). `parts` = the archive file(s) just written.
+/// main.rs, after "DONE": run the test unless skipped (offline/WinRE, --stress-minutes 0,
+/// --lite without --stress-minutes, on battery, the window was closed). `parts` = the
+/// archive file(s) just written.
 pub fn after_archive(cli: &Cli, det: &Detection, parts: &[PathBuf]) {
     let Some(first) = parts.first() else { return };
-    if cli.stress_minutes == 0 {
+    let minutes = cli.stress_minutes();
+    if cli.lite && cli.stress_minutes.is_none() {
+        skipped(
+            &["\n(Stability test skipped: --lite)"],
+            "quick test run (--lite)",
+        );
         return;
     }
-    if cli.lite {
-        outln!("\n(Stability test skipped: --lite)");
+    if minutes == 0 {
+        crate::ui::emit(crate::ui::UiEvent::StressSkipped(
+            "turned off (--stress-minutes 0)".into(),
+        ));
         return;
     }
     if det.target.is_offline() || det.winpe {
-        outln!("\n(Stability test skipped: offline/WinRE mode)");
+        skipped(
+            &["\n(Stability test skipped: offline/WinRE mode)"],
+            "not done in Windows Recovery / offline mode",
+        );
         return;
     }
     if on_battery() {
-        outln!("\nStability test skipped: the PC is running on battery. Plug in the charger and");
-        outln!("run \"crashlogs.exe stress\" to run it.");
+        skipped(
+            &[
+                "\nStability test skipped: the PC is running on battery. Plug in the charger and",
+                "run \"crashlogs.exe stress\" to run it.",
+            ],
+            "the PC is running on battery (plug in the charger and run \"crashlogs.exe stress\")",
+        );
+        return;
+    }
+    if crate::ui::close_requested() {
+        crate::ui::emit(crate::ui::UiEvent::StressSkipped(
+            "the window was closed".into(),
+        ));
         return;
     }
     let dirs = dirs_with_fallbacks(first.parent().map(Path::to_path_buf), det);
     let mut log = StressLog::create(&dirs, &stress_file_name(first));
     outln!("\nThe archive is saved: {}", first.display());
-    intro(cli.stress_minutes, &log);
-    let plan = Plan::new(cli.stress_minutes, cli.stress_mem_pct);
+    let plan = Plan::new(minutes, cli.stress_mem_pct);
+    set_active_cancel(Some(&plan.cancel));
+    if crate::ui::close_requested() {
+        // Closed in the moment between the check above and now.
+        plan.cancel.store(true, Ordering::SeqCst);
+    }
+    intro(minutes, &log, &plan);
     let j = execute(&plan, &mut log, Some(first));
+    set_active_cancel(None);
     let mut send = parts.to_vec();
     send.extend(log.path().map(Path::to_path_buf));
     if let Some(e) = &log.write_error {
@@ -2051,7 +2149,6 @@ pub fn after_archive(cli: &Cli, det: &Detection, parts: &[PathBuf]) {
     }
     result_box(&j, &send);
 }
-
 /// `crashlogs stress [--minutes N]`.
 pub fn standalone(cli: &Cli, minutes: u32) -> ExitCode {
     let det = target::detect(cli.offline.as_deref());
@@ -2071,8 +2168,8 @@ pub fn standalone(cli: &Cli, minutes: u32) -> ExitCode {
         .to_string();
     let dirs = dirs_with_fallbacks(out, &det);
     let mut log = StressLog::create(&dirs, &format!("crashlogs-{host}-{stamp}-stress.txt"));
-    intro(minutes, &log);
     let plan = Plan::new(minutes, cli.stress_mem_pct);
+    intro(minutes, &log, &plan);
     let j = execute(&plan, &mut log, None);
     let send: Vec<PathBuf> = log.path().map(Path::to_path_buf).into_iter().collect();
     if let Some(e) = &log.write_error {
@@ -2107,7 +2204,8 @@ mod tests {
             mixed_buf_bytes: MIB,
             cpus,
             inject,
-            console: false,
+            progress: false,
+            cancel: Arc::default(),
         }
     }
 
@@ -2144,6 +2242,37 @@ mod tests {
         let f = parse(&text);
         assert_eq!(f.phases_started, ["memory", "mixed", "per-core"]);
         assert_eq!(f.phases_ended.len(), 3);
+        assert!(f.running_phase().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_ends_the_test_with_a_cancelled_line() {
+        // The window's "Skip test": workers stop, the running phase ends CANCELLED, later
+        // phases are skipped, and the file ends with FINISHED ... CANCELLED (skipped by user).
+        let dir = tmp_dir("cancel");
+        let mut log = StressLog::create(std::slice::from_ref(&dir), "crashlogs-T-2-stress.txt");
+        let mut plan = tiny(None);
+        plan.memory = Duration::from_secs(60);
+        let cancel = Arc::clone(&plan.cancel);
+        let t = Instant::now();
+        let stopper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(400));
+            cancel.store(true, Ordering::SeqCst);
+        });
+        let j = execute(&plan, &mut log, None);
+        let _ = stopper.join();
+        assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+        assert_eq!(j.result, "CANCELLED");
+        let text = std::fs::read_to_string(log.path().unwrap()).unwrap();
+        let f = parse(&text);
+        assert_eq!(
+            f.result.as_deref(),
+            Some("CANCELLED (skipped by user)"),
+            "{text}"
+        );
+        assert!(text.contains("PHASE memory END CANCELLED"), "{text}");
+        assert!(text.contains("NOTE mixed: skipped by user"), "{text}");
         assert!(f.running_phase().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2250,6 +2379,7 @@ mod tests {
             notes: vec![],
             cpu_errors: cpus.iter().map(|c| (*c, 1)).collect(),
             aborted: None,
+            cancelled: false,
         };
         let whea = |id: u32| WheaCount {
             total: 1,

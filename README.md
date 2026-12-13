@@ -7,18 +7,22 @@ keeps crashing. It only reads from your PC: it doesn't change any settings or fi
 
 1. Double-click `crashlogs.exe`.
 2. Click **Yes** when Windows asks for administrator permission.
-3. Wait while it works: usually 2–5 minutes, longer on a slow disk. A black window shows its
-   progress. Leave it running.
-4. When it finishes, it prints `DONE. Please send this file:` and opens the folder with the file
-   selected. The file is named like `crashlogs-<PC name>-<date>.tar.zst` and is saved next to
-   `crashlogs.exe`.
-5. Then it runs a 5-minute **stability test** (CPU and memory). The PC may get loud and warm.
-   The evidence file is already saved, so nothing is lost if the PC crashes or freezes now: in
-   that case restart it and run `crashlogs.exe` again (that crash is useful evidence). You can
-   also close the window to skip the test. It is skipped on battery power.
-6. At the end it prints `STABILITY TEST: PASS` or `FAIL` and the files to send: the `.tar.zst`
-   file and a small `crashlogs-<PC name>-<date>-stress.txt` next to it. Send both back
-   (Google Drive, OneDrive, Dropbox, WeTransfer, ... the `.tar.zst` can be big).
+3. Wait while it works: usually 2–5 minutes, longer on a slow disk. A small **crashlogs** window
+   shows a progress bar and the list of things it collects (waiting / running / ok). Leave it
+   running. (If you close the window now it asks "Stop collecting?"; answer **No**.)
+4. When it finishes, the window shows **DONE - please send this file:** with the file's full
+   path, and the folder opens with the file selected. **Open folder** opens it again, **Copy
+   path** copies the path. The file is named like `crashlogs-<PC name>-<date>.tar.zst` and is
+   saved next to `crashlogs.exe`.
+5. Then, in the same window, it runs a 5-minute **stability test** (CPU and memory) with a
+   countdown. The PC may get loud and warm. The evidence file is already saved, so nothing is
+   lost if the PC crashes or freezes now: in that case restart it and run `crashlogs.exe` again
+   (that crash is useful evidence). **Skip test** (or closing the window) stops the test. It is
+   skipped on battery power.
+6. At the end the window shows `STABILITY TEST: PASS` or `FAIL` and the files to send: the
+   `.tar.zst` file and a small `crashlogs-<PC name>-<date>-stress.txt` next to it. Send both
+   back (Google Drive, OneDrive, Dropbox, WeTransfer, ... the `.tar.zst` can be big), then click
+   **Close**.
 
 To repeat only the stability test later (for example after changing BIOS settings), open a
 Command Prompt in the folder and run `crashlogs.exe stress` (or `crashlogs.exe stress --minutes 15`).
@@ -36,7 +40,8 @@ Command Prompt in the folder and run `crashlogs.exe stress` (or `crashlogs.exe s
    **File → Open** and click **This PC** to see the drives. Note the USB stick's letter, then
    close Notepad.
 4. Type the stick's letter followed by `:\crashlogs.exe`, for example `D:\crashlogs.exe`, and
-   press Enter. It finds your Windows installation by itself.
+   press Enter. It finds your Windows installation by itself and shows its progress as text in
+   the Command Prompt window.
 5. When it prints `DONE`, the file is on the USB stick. Press Enter, close the window, and
    choose **Turn off your PC**. If the stick is formatted FAT32, a big archive is split into
    several files (`...-part2.tar.zst`, `...-part3.tar.zst`, ...): send all of them.
@@ -74,11 +79,20 @@ below). The Security log and the full dump can contain personal data.
 
 ```
 crashlogs.exe [--days N] [--out DIR] [--lite] [--offline E:] [--level N] [--no-open]
-              [--no-pause]
+              [--no-pause] [--stress-minutes N] [--gui | --console]
 crashlogs.exe unpack <file.tar.zst> [dir]
+crashlogs.exe stress [--minutes N]
 hidden: --jobs N (collectors at once, 4), --max-bytes SIZE (staging budget),
-        --max-archive-bytes SIZE (8G), --max-part-bytes SIZE (3.9G on FAT32)
+        --max-archive-bytes SIZE (8G), --max-part-bytes SIZE (3.9G on FAT32),
+        --stress-mem-pct P (70), --gui-demo [--gui-screenshot PATH]
 ```
+
+Started by double-click it shows the progress window; started from a command prompt
+(cmd, PowerShell, Windows Terminal, the WinRE Command Prompt) it prints to that console as
+before. `--gui` / `--console` force one or the other. `--no-pause` doesn't wait at the end: in
+the window it closes it by itself (the exit code is still 0 = archive written, 1 = failed or
+stopped by the user). `unpack` and `stress` always print to the console. `--lite` runs no
+stability test unless `--stress-minutes` is given.
 
 `--lite` is a quick run for testing. It skips the read-only disk check (`fsutil dirty query`,
 `fsutil repair state`, plain `chkdsk` with no switches), msinfo32, `powercfg /energy` and

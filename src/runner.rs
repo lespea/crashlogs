@@ -177,8 +177,8 @@ fn finish(ctx: &Ctx, name: &str, outcome: Outcome, dur: Duration) -> CollectorEn
             Some(format!("panicked: {panic_msg}")),
         ),
     };
-    match e.status {
-        Status::Ok => outln!("[ok] {name} ({secs:.1}s)"),
+    let (line, note) = match e.status {
+        Status::Ok => (format!("[ok] {name} ({secs:.1}s)"), None),
         Status::Warn => {
             let more = e.warnings.len().saturating_sub(1);
             let extra = if more > 0 {
@@ -186,18 +186,36 @@ fn finish(ctx: &Ctx, name: &str, outcome: Outcome, dur: Duration) -> CollectorEn
             } else {
                 String::new()
             };
-            outln!("[warn] {name} ({secs:.1}s): {}{extra}", e.warnings[0]);
+            (
+                format!("[warn] {name} ({secs:.1}s): {}{extra}", e.warnings[0]),
+                Some(e.warnings[0].clone()),
+            )
         }
-        _ => outln!(
-            "[fail] {name} ({secs:.1}s): {}",
-            e.error.as_deref().unwrap_or("")
+        _ => (
+            format!(
+                "[fail] {name} ({secs:.1}s): {}",
+                e.error.as_deref().unwrap_or("")
+            ),
+            e.error.clone(),
         ),
-    }
+    };
+    report_done(name, e.status, secs, note, line);
     ctx.log(format!(
         "{name}: {:?} in {secs:.1}s; error={:?}; warnings={:?}; notes={:?}",
         e.status, e.error, e.warnings, e.notes
     ));
     e
+}
+
+/// Tell the UI a collector finished; `line` is its console progress line.
+pub fn report_done(name: &str, status: Status, secs: f64, note: Option<String>, line: String) {
+    crate::ui::emit(crate::ui::UiEvent::CollectorDone {
+        name: name.to_string(),
+        status,
+        secs,
+        note,
+        line,
+    });
 }
 
 /// Run all collectors with the default [`DEFAULT_JOBS`] and no streaming; returns one entry
@@ -305,6 +323,15 @@ pub fn run_streaming(
     let mut results: Vec<Option<CollectorEntry>> = vec![None; collectors.len()];
     let (tx, rx) = mpsc::channel::<Msg>();
 
+    let expected = |c: &Arc<dyn Collector>| {
+        panic::catch_unwind(AssertUnwindSafe(|| c.expected())).unwrap_or(Duration::from_secs(1))
+    };
+    crate::ui::emit(crate::ui::UiEvent::Planned(
+        collectors
+            .iter()
+            .map(|c| (c.name().to_string(), expected(c).as_secs_f64()))
+            .collect(),
+    ));
     let mut queue: Vec<(usize, Duration)> = Vec::new();
     for (i, c) in collectors.iter().enumerate() {
         let name = c.name();
@@ -312,13 +339,15 @@ pub fn run_streaming(
             Applicability::Yes => Ok(CollectorReport::default()),
             Applicability::Skip(r) => Err(anyhow::anyhow!(r)),
         }) {
-            Ok(Ok(_)) => {
-                let expected = panic::catch_unwind(AssertUnwindSafe(|| c.expected()))
-                    .unwrap_or(Duration::from_secs(1));
-                queue.push((i, expected));
-            }
+            Ok(Ok(_)) => queue.push((i, expected(c))),
             Ok(Err(reason)) => {
-                outln!("[skip] {name}: {reason}");
+                report_done(
+                    name,
+                    Status::Skip,
+                    0.0,
+                    Some(reason.to_string()),
+                    format!("[skip] {name}: {reason}"),
+                );
                 ctx.log(format!("{name}: skipped: {reason}"));
                 results[i] = Some(entry(
                     name,
@@ -354,6 +383,7 @@ pub fn run_streaming(
             let cctx = ctx.scoped(name);
             let tx = tx.clone();
             cctx.log("start");
+            crate::ui::emit(crate::ui::UiEvent::CollectorStarted(name.to_string()));
             let spawned = thread::Builder::new()
                 .name(format!("{THREAD_PREFIX}{name}"))
                 .spawn(move || {
@@ -386,6 +416,24 @@ pub fn run_streaming(
     loop {
         while running.len() < jobs {
             let Some(i) = queue.pop_front() else { break };
+            if ctx.is_cancelled() {
+                // The person stopped the run: don't start anything new.
+                let name = collectors[i].name();
+                let why = "not started: the run was stopped";
+                ctx.log(format!("{name}: {why}"));
+                report_done(
+                    name,
+                    Status::Skip,
+                    0.0,
+                    Some(why.into()),
+                    format!("[skip] {name}: {why}"),
+                );
+                let mut e = entry(name, Status::Skip, Duration::ZERO, Some(why.into()));
+                e.files = ctx.hand_off(name);
+                on_done(&e, true);
+                results[i] = Some(e);
+                continue;
+            }
             start(i, &mut running, &mut results);
             if let Some(e) = &mut results[i] {
                 // Could not start: nothing to hand off but the (empty) file list.
@@ -430,7 +478,13 @@ pub fn run_streaming(
                             "timed out after {}s, left running in background",
                             job.budget.as_secs()
                         );
-                        outln!("[warn] {}: {msg}", job.name);
+                        report_done(
+                            job.name,
+                            Status::Timeout,
+                            job.started.elapsed().as_secs_f64(),
+                            Some(msg.clone()),
+                            format!("[warn] {}: {msg}", job.name),
+                        );
                         ctx.log(format!("{}: {msg}", job.name));
                         results[i] = Some(entry(
                             job.name,
@@ -478,6 +532,7 @@ where
     let cctx = ctx.scoped(name);
     let (tx, rx) = mpsc::channel();
     let t = Instant::now();
+    crate::ui::emit(crate::ui::UiEvent::CollectorStarted(name.to_string()));
     let spawned = thread::Builder::new()
         .name(format!("{THREAD_PREFIX}{name}"))
         .spawn(move || {
@@ -495,7 +550,13 @@ where
             Ok(outcome) => finish(ctx, name, outcome, t.elapsed()),
             Err(_) => {
                 let msg = format!("timed out after {}s", budget.as_secs());
-                outln!("[warn] {name}: {msg}");
+                report_done(
+                    name,
+                    Status::Timeout,
+                    t.elapsed().as_secs_f64(),
+                    Some(msg.clone()),
+                    format!("[warn] {name}: {msg}"),
+                );
                 entry(name, Status::Timeout, t.elapsed(), Some(msg))
             }
         },
@@ -722,6 +783,29 @@ mod tests {
             Duration::from_secs(2)
         );
         assert_eq!(t("y").expected(), Duration::from_secs(1));
+        let _ = std::fs::remove_dir_all(&ctx.staging);
+    }
+
+    #[test]
+    fn stopped_run_starts_nothing_new() {
+        // "Stop collecting" in the window cancels the Ctx: queued collectors are skipped
+        // (and still handed off), running ones finish as usual.
+        let ctx = crate::ctx::tests::test_ctx("stopped");
+        ctx.cancel();
+        let cs: Vec<Box<dyn Collector>> = vec![Box::new(t("a")), Box::new(t("b"))];
+        let mut handed = Vec::new();
+        let (e, detached) = run_streaming(&ctx, cs, 1, &mut |e, complete| {
+            assert!(complete);
+            handed.push(e.name.clone());
+        });
+        assert!(e.iter().all(|e| e.status == Status::Skip), "{e:?}");
+        assert!(
+            e[0].error
+                .as_deref()
+                .is_some_and(|m| m.contains("run was stopped"))
+        );
+        assert_eq!(handed, ["a", "b"]);
+        assert!(detached.pending().is_empty());
         let _ = std::fs::remove_dir_all(&ctx.staging);
     }
 
