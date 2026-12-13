@@ -50,7 +50,7 @@ impl Section for Hardware {
         let (nf, md_sensors) = sensors::run(a, &p, now, &mut out);
         let (df, md_storage) = storage::run(a, &ev.events, &mut out);
         let (pf, md_power) = power::run(a, &ev.events, ev.present, &p, &mut out);
-        let md_try = synthesize(&p, now, &wf, &sf, &nf, &df, &pf, &mut out);
+        let md_try = synthesize(&p, now, ev.present, &wf, &sf, &nf, &df, &pf, &mut out);
         let mut md = String::from("\n");
         if !ev.present {
             let _ = writeln!(
@@ -97,6 +97,7 @@ impl Section for Hardware {
 fn synthesize(
     p: &platform::Platform,
     now: jiff::Timestamp,
+    events_known: bool,
     w: &whea::WheaFacts,
     s: &stress::StressFacts,
     n: &sensors::SensorFacts,
@@ -160,6 +161,31 @@ fn synthesize(
         ));
     }
 
+    // A memory overclock is only a suspect when something is actually unstable. On a PC with
+    // no crashes and no hardware errors the configuration alone is not worth a warning:
+    // keep it in the chapter as info.
+    let unstable = !mem_evidence.is_empty()
+        || !crashes_hint.is_empty()
+        || pw.kp41 > 0
+        || pw.unexpected_6008 > 0
+        || w.total > 0
+        || s.cpu_errors > 0;
+    let quiet = events_known && !unstable;
+    if quiet {
+        for f in out
+            .findings
+            .iter_mut()
+            .filter(|f| f.title.starts_with("RAM overclocked by "))
+        {
+            f.severity = Severity::Info;
+            f.score = 0;
+            f.details.insert(
+                0,
+                "no crashes, unexpected shutdowns, WHEA errors or stress-test errors in this archive: nothing to act on unless crashes start".into(),
+            );
+        }
+    }
+
     // Ordered steps.
     let mut steps: Vec<String> = Vec::new();
     if p.memory_oc {
@@ -203,6 +229,12 @@ fn synthesize(
         steps.push("**Storage:** back up now; replace the disk(s) with SMART warnings.".into());
     }
     let _ = writeln!(md, "### What to try (hardware)\n");
+    if quiet {
+        let _ = writeln!(
+            md,
+            "_No crashes or hardware errors in this archive: these steps only matter if the PC becomes unstable._\n"
+        );
+    }
     for (i, st) in steps.iter().enumerate() {
         let _ = writeln!(md, "{}. {st}", i + 1);
     }
@@ -214,6 +246,35 @@ fn synthesize(
 mod tests {
     use super::*;
     use crate::report::test_util::TempArchive;
+
+    /// EXPO on a PC whose logs show no crashes or hardware errors: context, not a warning.
+    #[test]
+    fn expo_without_instability_is_info() {
+        let t = TempArchive::new("hw-expo-quiet");
+        t.put(
+            crate::model::SMBIOS_MEMORY_JSON,
+            r#"{"memory_devices":[
+                 {"handle":1,"locator":"DIMM 1","populated":true,"size_mb":49152,"memory_type":"DDR5","speed_mts":5200,"configured_speed_mts":6200,"part_number":"EX-6400","rank":2},
+                 {"handle":2,"locator":"DIMM 2","populated":true,"size_mb":49152,"memory_type":"DDR5","speed_mts":5200,"configured_speed_mts":6200,"part_number":"EX-6400","rank":2}]}"#,
+        );
+        t.put(
+            &crate::model::cim_path("Win32_Processor"),
+            r#"[{"Name":"AMD Ryzen 9 9950X3D 16-Core Processor","SocketDesignation":"AM5"}]"#,
+        );
+        t.put(
+            crate::model::KEY_EVENTS_JSONL,
+            "{\"time\":\"2026-12-01T10:00:00Z\",\"channel\":\"System\",\"provider\":\"Microsoft-Windows-Kernel-General\",\"event_id\":12,\"level\":\"Information\",\"record_id\":1,\"computer\":\"PC\",\"data\":{}}\n",
+        );
+        let rep = Hardware.run(&t.archive()).unwrap();
+        let f = rep
+            .findings
+            .iter()
+            .find(|f| f.title.starts_with("RAM overclocked by EXPO"))
+            .expect("EXPO finding kept as context");
+        assert_eq!(f.severity, Severity::Info, "{f:?}");
+        assert_eq!(f.score, 0);
+        assert!(rep.markdown.contains("No crashes or hardware errors"));
+    }
 
     /// The whole section on a synthetic archive: EXPO RAM + WHEA + a failed stress test.
     #[test]
