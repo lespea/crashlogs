@@ -3,15 +3,21 @@
 //! Split into several collectors so the slow parts run in parallel:
 //! - `System commands` (live): systeminfo, driverquery, pnputil, tasklist, ipconfig, verifier,
 //!   powercfg, `env.txt`.
-//! - `msinfo32`, `dxdiag` (live, slow; both wait for their output file to settle).
+//! - `dxdiag` (live, slow; waits for its output file to settle).
+//! - `msinfo32` (live, `--deep` only): ~100 s and mostly a duplicate of the CIM data.
 //! - `CIM/WMI` (live): every `model::CIM_CLASSES` + `hotfixes.json` via `ctx.powershell_json`.
 //! - `Registry exports` (live): raw `reg export` dumps into `registry/*.reg`.
 //! - `Registry and services` (both modes): typed `registry/*.json`, `services.json`,
-//!   `installed_programs.json`, `pending_reboot.json`. Offline the target's SYSTEM/SOFTWARE
-//!   hives (+ `.LOG1/.LOG2`) are copied to a temp dir inside staging, loaded privately with
-//!   `RegLoadAppKeyW`, and the copies are deleted afterwards. No PowerShell offline.
-//! - `DISM offline image` (offline): `dism /image:<root> /get-packages|/get-drivers`, plus
-//!   `hotfixes.json` parsed from the package list.
+//!   `installed_programs.json`, `pending_reboot.json`, and offline without `--deep` also
+//!   `hotfixes.json` from the CBS package list. Offline the target's SYSTEM/SOFTWARE hives
+//!   (+ `.LOG1/.LOG2`) are copied to a scratch dir OUTSIDE staging (see [`hive_scratch_dir`];
+//!   SYSTEM holds the boot key, so a copy must never reach the archive), loaded privately
+//!   with `RegLoadAppKeyW`, and unloaded + deleted on every exit path (error, panic,
+//!   cancellation). The target's own hive files are only ever read. No PowerShell offline.
+//! - `DISM offline image` (offline, `--deep` only): `dism /image:<root> /get-packages|
+//!   /get-drivers`, plus `hotfixes.json` parsed from the package list. `--deep` only because
+//!   DISM loads the image's SOFTWARE/COMPONENTS/SYSTEM hives read-write: dirty hives get their
+//!   logs replayed and flushed back, i.e. it modifies the system being diagnosed.
 //! - `Power diagnostics` (live, `--deep`): `powercfg /energy`, `powercfg /sleepstudy`.
 //!
 //! Conventions beyond `model.rs`:
@@ -22,8 +28,17 @@
 //! - `MSAcpi_ThermalZoneTemperature.json` rows get `CurrentTemperatureCelsius`.
 //! - `services.json` rows are [`ServiceEntry`] plus `group` and (live) `exit_code`.
 //! - `hotfixes.json`: `{HotFixID, Description, InstalledOn (yyyy-MM-dd), InstalledBy, Caption}`
-//!   live; offline the same keys (InstalledBy/Caption empty) plus `PackageIdentity`, `State`,
-//!   `ReleaseType`, `InstallTime` (raw DISM text).
+//!   live. Offline the same keys (InstalledBy/Caption empty; HotFixID `KBnnnnnnn` from the
+//!   package name or empty) plus `PackageIdentity` and `State`, and:
+//!   - without `--deep` (best effort, from the offline SOFTWARE hive copy,
+//!     `Component Based Servicing\Packages\<identity>`): only packages with `Visibility` 1 (or
+//!     none), the ones DISM lists; `State` = `CurrentState` as DISM names it (`Installed`,
+//!     `Superseded`, `Staged`, ... or `Unknown (0xNN)`); `InstallTime` = RFC3339 UTC from
+//!     `InstallTimeHigh/Low` (FILETIME) and `InstalledOn` its UTC date; `InstallClient`;
+//!     `Description` empty (the release type lives in the .mum, not the registry);
+//!     `Source` = `CBS registry`.
+//!   - with `--deep` (DISM): `ReleaseType` (also in `Description`), `InstallTime` (raw DISM
+//!     text), `InstalledOn` parsed from it.
 //! - Extra registry JSON: `registry/WER.json` and `registry/Run.json` (key path →
 //!   [`RegistryValues`]), `registry/ComputerName.json`, `registry/SessionManager.json`
 //!   ([`RegistryValues`]).
@@ -68,8 +83,30 @@ const REG_WER_JSON: &str = "registry/WER.json";
 const REG_RUN_JSON: &str = "registry/Run.json";
 use crate::model::REG_COMPUTER_NAME_JSON;
 const REG_SESSION_MANAGER_JSON: &str = "registry/SessionManager.json";
-/// Temp dir (inside staging) for the offline hive copies; removed before the collector ends.
-const HIVE_TMP_DIR: &str = "_sysinfo_hive_tmp";
+
+/// Scratch dir for the offline hive copies: OUTSIDE staging (a sibling
+/// `<staging>-scratch\sysinfo-hives`), so a copy can never end up in the archive, not even if
+/// cleanup fails or the collector is abandoned on timeout. Created and deleted by [`Roots`].
+/// (Kept in this one function so it can be swapped for a shared `ctx.scratch_dir()`.)
+fn hive_scratch_dir(ctx: &Ctx) -> PathBuf {
+    let name = ctx
+        .staging
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "crashlogs".into());
+    let parent = ctx
+        .staging
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    parent
+        .join(format!("{name}{SCRATCH_SUFFIX}"))
+        .join("sysinfo-hives")
+}
+
+/// Suffix of the scratch root made by [`hive_scratch_dir`]; [`Roots::release`] removes a
+/// parent with this suffix once it is empty.
+const SCRATCH_SUFFIX: &str = "-scratch";
 
 pub fn collectors() -> Vec<Box<dyn Collector>> {
     vec![
@@ -370,6 +407,14 @@ impl Collector for Commands {
     }
 }
 
+/// Live-only collectors that also need `--deep`: `Skip("offline")`, else `Skip("needs --deep")`.
+fn live_deep_only(ctx: &Ctx) -> Applicability {
+    match Applicability::live_only(ctx) {
+        Applicability::Yes if !ctx.flags.deep => Applicability::Skip("needs --deep".into()),
+        a => a,
+    }
+}
+
 struct PowerDeep;
 
 impl Collector for PowerDeep {
@@ -377,10 +422,7 @@ impl Collector for PowerDeep {
         "Power diagnostics (--deep)"
     }
     fn applies(&self, ctx: &Ctx) -> Applicability {
-        match Applicability::live_only(ctx) {
-            Applicability::Yes if !ctx.flags.deep => Applicability::Skip("needs --deep".into()),
-            a => a,
-        }
+        live_deep_only(ctx)
     }
     fn budget(&self) -> Duration {
         Duration::from_secs(200)
@@ -447,6 +489,7 @@ fn run_report_tool(
     Ok(r)
 }
 
+/// `--deep` only: takes ~100 s and most of the .nfo duplicates `system/cim/*.json`.
 struct Msinfo32;
 
 impl Collector for Msinfo32 {
@@ -454,7 +497,7 @@ impl Collector for Msinfo32 {
         "msinfo32"
     }
     fn applies(&self, ctx: &Ctx) -> Applicability {
-        Applicability::live_only(ctx)
+        live_deep_only(ctx)
     }
     fn budget(&self) -> Duration {
         Duration::from_secs(330)
@@ -760,7 +803,9 @@ impl Collector for RegExports {
 // =============================================================================================
 
 /// Root keys to read from: live `HKLM\SYSTEM`/`HKLM\SOFTWARE`, or the roots of privately
-/// loaded hive copies (then `tmp` holds the copies and is deleted when this is dropped).
+/// loaded hive copies. Offline this is the cleanup guard: `tmp` holds the copies, and
+/// [`Roots::release`] (called by `Drop` too, so also on `?`, panics and early returns) closes
+/// the hive handles first and then deletes `tmp`.
 struct Roots {
     system: Option<Key>,
     software: Option<Key>,
@@ -790,8 +835,13 @@ impl Roots {
     }
 
     /// Copy `<config_dir>\SYSTEM` and `SOFTWARE` (with their logs) to `tmp` and load them.
-    /// SYSTEM is required; a SOFTWARE failure is returned as a warning.
-    fn offline(config_dir: &Path, tmp: &Path) -> Result<(Roots, Vec<String>)> {
+    /// SYSTEM is required; a SOFTWARE failure is returned as a warning. Stops (and cleans up)
+    /// if the run is cancelled between the two hives.
+    fn offline(ctx: &Ctx, config_dir: &Path, tmp: &Path) -> Result<(Roots, Vec<String>)> {
+        if ctx.is_cancelled() {
+            anyhow::bail!("run is shutting down");
+        }
+        // Leftovers of an earlier, killed run.
         let _ = fs::remove_dir_all(tmp);
         fs::create_dir_all(tmp).with_context(|| format!("creating {}", tmp.display()))?;
         // From here on, Drop removes `tmp` again (also on error).
@@ -806,6 +856,10 @@ impl Roots {
         let system = load_hive_copy(config_dir, "SYSTEM", tmp)?;
         roots.cs = resolve_control_set(&system);
         roots.system = Some(system);
+        if ctx.is_cancelled() {
+            // `roots` unloads SYSTEM and deletes `tmp` on the way out.
+            anyhow::bail!("run is shutting down (SOFTWARE hive not loaded)");
+        }
         match load_hive_copy(config_dir, "SOFTWARE", tmp) {
             Ok(k) => roots.software = Some(k),
             Err(e) => warnings.push(format!("SOFTWARE hive not read: {e:#}")),
@@ -826,14 +880,25 @@ impl Roots {
         self.sys(&format!(r"{}\{rel}", self.cs))
     }
 
-    /// Close the hives and delete the temp copies.
+    /// Close the hives, delete the temp copies, and the scratch root too if that is now
+    /// empty. Idempotent.
     fn release(&mut self) -> io::Result<()> {
+        // Handles first: the copies cannot be deleted while loaded.
         self.system.take();
         self.software.take();
-        match self.tmp.take() {
-            Some(t) => remove_dir_retry(&t),
-            None => Ok(()),
+        let Some(t) = self.tmp.take() else {
+            return Ok(());
+        };
+        remove_dir_retry(&t)?;
+        if let Some(parent) = t.parent()
+            && parent
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().ends_with(SCRATCH_SUFFIX))
+        {
+            // Only succeeds if empty (another user of the scratch root keeps it alive).
+            let _ = fs::remove_dir(parent);
         }
+        Ok(())
     }
 }
 
@@ -1397,23 +1462,26 @@ fn strip_args(s: &str) -> String {
     if let Some(rest) = s.strip_prefix('"') {
         return rest.split('"').next().unwrap_or("").trim().to_string();
     }
+    // ASCII lower-casing keeps every byte offset, and the offsets below always sit right
+    // after an ASCII extension, so they are char boundaries in `s` too; `get` keeps it
+    // panic-free regardless.
     let lower = s.to_ascii_lowercase();
     let mut cut = None;
     for ext in [".exe", ".sys", ".dll"] {
         let mut from = 0;
-        while let Some(i) = lower[from..].find(ext) {
+        while let Some(i) = lower.get(from..).and_then(|r| r.find(ext)) {
             let end = from + i + ext.len();
-            if lower[end..].chars().next().is_none_or(char::is_whitespace) {
+            if lower
+                .get(end..)
+                .is_none_or(|r| r.chars().next().is_none_or(char::is_whitespace))
+            {
                 cut = Some(cut.map_or(end, |c: usize| c.min(end)));
                 break;
             }
             from = end;
         }
     }
-    match cut {
-        Some(end) => s[..end].to_string(),
-        None => s.to_string(),
-    }
+    cut.and_then(|end| s.get(..end)).unwrap_or(s).to_string()
 }
 
 /// Expand the `%VAR%`s that appear in ImagePaths, relative to the target.
@@ -1487,8 +1555,11 @@ fn image_path_candidates(
         let mut v = Vec::new();
         // Offline the install's own drive letter is unknown (WinRE re-letters drives):
         // try the path below the target root first.
-        if offline && p.as_bytes().get(2) == Some(&b'\\') && p.len() > 3 {
-            v.push(root.join(&p[3..]));
+        if offline
+            && p.as_bytes().get(2) == Some(&b'\\')
+            && let Some(rest) = p.get(3..).filter(|r| !r.is_empty())
+        {
+            v.push(root.join(rest));
         }
         v.push(PathBuf::from(p));
         v
@@ -1692,7 +1763,8 @@ fn services(
 }
 
 /// Everything read through `roots`: the typed registry JSON, services.json,
-/// installed_programs.json and pending_reboot.json.
+/// installed_programs.json and pending_reboot.json. Returns early once the run is cancelled
+/// so the caller can unload the hives promptly.
 fn write_registry_files(
     ctx: &Ctx,
     roots: &Roots,
@@ -1738,6 +1810,9 @@ fn write_registry_files(
         "ComputerName",
         computer_name(roots),
     );
+    if ctx.is_cancelled() {
+        return;
+    }
     if roots.software.is_some() {
         write_values(
             ctx,
@@ -1754,16 +1829,26 @@ fn write_registry_files(
                 r.warn(format!("{rel}: {e:#}"));
             }
         }
+        if ctx.is_cancelled() {
+            return;
+        }
         let programs = installed_programs(roots);
         r.note(format!("{} installed programs", programs.len()));
         if let Err(e) = ctx.write_json(INSTALLED_PROGRAMS_JSON, &programs) {
             r.warn(format!("{INSTALLED_PROGRAMS_JSON}: {e:#}"));
         }
     }
+    if ctx.is_cancelled() {
+        return;
+    }
     if let Err(e) = ctx.write_json(PENDING_REBOOT_JSON, &pending_reboot(roots)) {
         r.warn(format!("{PENDING_REBOOT_JSON}: {e:#}"));
     }
     let svcs = services(ctx, roots, scm, windows_dir, root);
+    if ctx.is_cancelled() {
+        // Partial: don't write a services.json that looks complete.
+        return;
+    }
     if svcs.is_empty() {
         r.warn("no services found in the registry");
     } else {
@@ -1801,7 +1886,7 @@ fn open_roots(ctx: &Ctx, r: &mut CollectorReport) -> Option<Roots> {
         };
     }
     let config = ctx.target.system32().join("config");
-    match Roots::offline(&config, &staged(ctx, HIVE_TMP_DIR)) {
+    match Roots::offline(ctx, &config, &hive_scratch_dir(ctx)) {
         Ok((roots, warnings)) => {
             for w in warnings {
                 r.warn(w);
@@ -1837,7 +1922,7 @@ impl Collector for Registry {
         let mut r = CollectorReport::default();
         let windows_dir = ctx.target.windows_dir();
         let root = ctx.target.root();
-        thread::scope(|s| {
+        thread::scope(|s| -> Result<()> {
             // SCM states via PowerShell (live only) while the registry is read.
             let scm_thread = if ctx.target.is_offline() {
                 None
@@ -1847,19 +1932,149 @@ impl Collector for Registry {
                     .spawn_scoped(s, || query_scm(ctx))
                     .ok()
             };
+            // From here on `roots` is the cleanup guard: whatever happens below (error, panic,
+            // cancellation), dropping it unloads the hives and deletes the scratch copies.
             let Some(mut roots) = open_roots(ctx, &mut r) else {
-                return;
+                return Ok(());
             };
+            test_hook("registry:hives-loaded", ctx)?;
             let (scm, notes) = scm_thread.and_then(|h| h.join().ok()).unwrap_or_default();
             for n in notes {
                 r.note(n);
             }
             write_registry_files(ctx, &roots, &scm, &windows_dir, &root, &mut r);
+            // Offline the DISM collector (--deep) writes hotfixes.json instead.
+            if ctx.target.is_offline() && !ctx.flags.deep && !ctx.is_cancelled() {
+                write_cbs_hotfixes(ctx, &roots, &mut r);
+            }
+            test_hook("registry:before-release", ctx)?;
             if let Err(e) = roots.release() {
                 r.warn(format!("could not delete the temp hive copies: {e}"));
             }
-        });
+            Ok(())
+        })?;
+        if ctx.is_cancelled() {
+            r.note("run cancelled: stopped early, hives released");
+        }
         Ok(r)
+    }
+}
+
+/// Test-only fault injection: tests install a hook that can fail, panic or cancel at a named
+/// point of a collector run. Without a hook (and outside tests) it does nothing.
+#[cfg(test)]
+fn test_hook(point: &str, ctx: &Ctx) -> Result<()> {
+    tests::HOOK.with_borrow(|h| h.as_ref().map_or(Ok(()), |f| f(point, ctx)))
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn test_hook(_point: &str, _ctx: &Ctx) -> Result<()> {
+    Ok(())
+}
+
+// ---- offline hotfixes from the CBS package list ----------------------------------------------
+
+/// Packages DISM `/get-packages` lists, under SOFTWARE.
+const CBS_PACKAGES: &str = r"Microsoft\Windows\CurrentVersion\Component Based Servicing\Packages";
+
+/// CBS `CurrentState` → the state name DISM prints.
+fn cbs_state_name(state: u64) -> String {
+    let name = match state {
+        0x00 => "Not Present",
+        0x05 => "Uninstall Pending",
+        0x10 => "Resolving",
+        0x20 => "Resolved",
+        0x30 => "Staging",
+        0x40 => "Staged",
+        0x50 => "Superseded",
+        0x60 => "Install Pending",
+        0x65 => "Partially Installed",
+        0x70 => "Installed",
+        0x80 => "Permanent",
+        n => return format!("Unknown (0x{n:x})"),
+    };
+    name.to_string()
+}
+
+/// FILETIME halves (100 ns ticks since 1601-01-01 UTC) → timestamp; `None` for 0, years
+/// before 1990 (unset/garbage) or out of range.
+fn filetime(high: u64, low: u64) -> Option<jiff::Timestamp> {
+    const TICKS_PER_SEC: u64 = 10_000_000;
+    const EPOCH_DIFF_SECS: i64 = 11_644_473_600;
+    let ticks = ((high & 0xffff_ffff) << 32) | (low & 0xffff_ffff);
+    let secs = i64::try_from(ticks / TICKS_PER_SEC).ok()? - EPOCH_DIFF_SECS;
+    let nanos = i32::try_from((ticks % TICKS_PER_SEC) * 100).ok()?;
+    let t = jiff::Timestamp::new(secs, nanos).ok()?;
+    (t.as_second() >= 631_152_000).then_some(t) // 1990-01-01
+}
+
+/// One `...\Component Based Servicing\Packages\<identity>` key → hotfixes.json row (see the
+/// module doc). `None` for hidden packages (`Visibility` 2: the thousands of component
+/// packages DISM does not list either).
+fn shape_cbs_package(identity: &str, v: &RegistryValues) -> Option<Json> {
+    if num(v, "Visibility").is_some_and(|n| n != 1) {
+        return None;
+    }
+    let time = match (num(v, "InstallTimeHigh"), num(v, "InstallTimeLow")) {
+        (Some(h), Some(l)) => filetime(h, l),
+        _ => None,
+    };
+    let fmt = |f: &str| time.map(|t| t.strftime(f).to_string()).unwrap_or_default();
+    Some(json!({
+        "HotFixID": kb_of(identity),
+        "Description": "",
+        "InstalledOn": fmt("%Y-%m-%d"),
+        "InstalledBy": "",
+        "Caption": "",
+        "PackageIdentity": identity,
+        "State": num(v, "CurrentState").map(cbs_state_name).unwrap_or_default(),
+        "InstallTime": fmt("%Y-%m-%dT%H:%M:%SZ"),
+        "InstallClient": text(v, "InstallClient").unwrap_or_default(),
+        "Source": "CBS registry",
+    }))
+}
+
+/// hotfixes.json rows from the CBS package list; `None` if the key is missing. Stops early
+/// (returning what it has) once the run is cancelled.
+fn cbs_hotfixes(ctx: &Ctx, roots: &Roots) -> Option<Vec<Json>> {
+    let packages = roots.sw(CBS_PACKAGES)?;
+    let mut rows = Vec::new();
+    for name in subkeys(&packages) {
+        if ctx.is_cancelled() {
+            break;
+        }
+        if let Ok(k) = packages.open(&name)
+            && let Some(row) = shape_cbs_package(&name, &read_values(&k))
+        {
+            rows.push(row);
+        }
+    }
+    Some(rows)
+}
+
+/// Offline without `--deep`: hotfixes.json from the SOFTWARE hive copy instead of DISM
+/// (which would modify the target).
+fn write_cbs_hotfixes(ctx: &Ctx, roots: &Roots, r: &mut CollectorReport) {
+    if roots.software.is_none() {
+        r.note("hotfixes.json not written: SOFTWARE hive not loaded");
+        return;
+    }
+    let Some(rows) = cbs_hotfixes(ctx, roots) else {
+        r.note(format!(
+            "hotfixes.json not written: no {CBS_PACKAGES} key in SOFTWARE"
+        ));
+        return;
+    };
+    if ctx.is_cancelled() {
+        return;
+    }
+    r.note(format!(
+        "{} packages from the CBS registry in hotfixes.json (dism /get-packages needs --deep)",
+        rows.len()
+    ));
+    if let Err(e) = ctx.write_json(HOTFIXES_JSON, &rows) {
+        r.warn(format!("{HOTFIXES_JSON}: {e:#}"));
     }
 }
 
@@ -1880,9 +2095,11 @@ fn us_date_to_iso(s: &str) -> Option<String> {
 fn kb_of(identity: &str) -> String {
     let upper = identity.to_ascii_uppercase();
     let mut from = 0;
-    while let Some(i) = upper[from..].find("KB") {
+    while let Some(i) = upper.get(from..).and_then(|r| r.find("KB")) {
         let start = from + i + 2;
-        let digits: String = upper[start..]
+        let digits: String = upper
+            .get(start..)
+            .unwrap_or_default()
             .chars()
             .take_while(char::is_ascii_digit)
             .collect();
@@ -1939,6 +2156,10 @@ fn parse_dism_packages(text: &str) -> Vec<Json> {
     rows.into_iter().map(Json::Object).collect()
 }
 
+/// Offline, `--deep` only: `dism /image:` loads the image's SOFTWARE/COMPONENTS/SYSTEM hives
+/// read-write (dirty hives get their logs replayed and flushed back), so it modifies the
+/// target. Without `--deep`, hotfixes.json comes from the CBS registry (`Registry and
+/// services`).
 struct DismOffline;
 
 impl Collector for DismOffline {
@@ -1946,10 +2167,12 @@ impl Collector for DismOffline {
         "DISM offline image"
     }
     fn applies(&self, ctx: &Ctx) -> Applicability {
-        if ctx.target.is_offline() {
-            Applicability::Yes
-        } else {
+        if !ctx.target.is_offline() {
             Applicability::Skip("offline only (live uses Get-HotFix)".into())
+        } else if !ctx.flags.deep {
+            Applicability::Skip("needs --deep".into())
+        } else {
+            Applicability::Yes
         }
     }
     fn budget(&self) -> Duration {
@@ -2009,8 +2232,13 @@ impl Collector for DismOffline {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
     use super::*;
     use crate::ctx::tests::test_ctx;
+    use crate::ctx::{Flags, Settings, Since};
+    use crate::target::{Detection, Target};
 
     fn utf16z(parts: &[&str]) -> Vec<u8> {
         let mut v = Vec::new();
@@ -2296,14 +2524,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn offline_hives_end_to_end() {
-        let ctx = test_ctx("sysinfo-hive").scoped("reg");
-        let config = ctx.staging.join("fake_config");
-        fs::create_dir_all(&config).unwrap();
-        let system_hive = config.join("SYSTEM");
-        let software_hive = config.join("SOFTWARE");
-        make_hive(&system_hive, |k| {
+    /// Fake target SYSTEM hive (control set 002 current, two services, BIOS info, ...).
+    fn fake_system_hive(system_hive: &Path) {
+        make_hive(system_hive, |k| {
             k.create("Select")?.set_u32("Current", 2)?;
             k.create(r"ControlSet001\Control\CrashControl")?
                 .set_u32("CrashDumpEnabled", 0)?;
@@ -2340,7 +2563,42 @@ mod tests {
                 .set_string("SystemManufacturer", "ACME")?;
             Ok(())
         });
-        make_hive(&software_hive, |k| {
+        wait_unloaded(system_hive);
+    }
+
+    const KB_PACKAGE: &str = "Package_for_KB5043080~31bf3856ad364e35~amd64~~26100.1742.1.10";
+    const FOD_PACKAGE: &str =
+        "Microsoft-Windows-FodMetadata-Package~31bf3856ad364e35~amd64~~10.0.26100.1";
+    const UNICODE_PACKAGE: &str = "Paket-Größe-ü~31bf3856ad364e35~amd64~~1.0";
+    const KB_INSTALL_TIME: &str = "2024-09-26T23:43:00Z";
+
+    /// FILETIME halves for an RFC3339 time.
+    fn filetime_halves(rfc3339: &str) -> (u32, u32) {
+        let t: jiff::Timestamp = rfc3339.parse().unwrap();
+        let ticks = u64::try_from(t.as_second() + 11_644_473_600).unwrap() * 10_000_000;
+        ((ticks >> 32) as u32, (ticks & 0xffff_ffff) as u32)
+    }
+
+    /// Fake target SOFTWARE hive, including a CBS package list: a visible KB package, its
+    /// hidden child, a superseded package without a time, and a non-ASCII one with an
+    /// unknown state and no Visibility value.
+    fn fake_software_hive(software_hive: &Path) {
+        make_hive(software_hive, |k| {
+            let pk = |name: &str| k.create(format!(r"{CBS_PACKAGES}\{name}"));
+            let kb = pk(KB_PACKAGE)?;
+            kb.set_u32("Visibility", 1)?;
+            kb.set_u32("CurrentState", 0x70)?;
+            let (high, low) = filetime_halves(KB_INSTALL_TIME);
+            kb.set_u32("InstallTimeHigh", high)?;
+            kb.set_u32("InstallTimeLow", low)?;
+            kb.set_string("InstallClient", "UpdateAgentLCU")?;
+            let hidden = pk(&KB_PACKAGE.replace("Package_for", "Package_1_for"))?;
+            hidden.set_u32("Visibility", 2)?;
+            hidden.set_u32("CurrentState", 0x70)?;
+            let fod = pk(FOD_PACKAGE)?;
+            fod.set_u32("Visibility", 1)?;
+            fod.set_u32("CurrentState", 0x50)?;
+            pk(UNICODE_PACKAGE)?.set_u32("CurrentState", 0x42)?;
             let a = k.create(r"Microsoft\Windows\CurrentVersion\Uninstall\App1")?;
             a.set_string("DisplayName", "App One")?;
             a.set_string("DisplayVersion", "1.0")?;
@@ -2361,11 +2619,21 @@ mod tests {
                 .set_u32("DumpType", 2)?;
             Ok(())
         });
-        wait_unloaded(&system_hive);
-        wait_unloaded(&software_hive);
+        wait_unloaded(software_hive);
+    }
 
-        let tmp = ctx.staging.join(HIVE_TMP_DIR);
-        let (mut roots, warnings) = Roots::offline(&config, &tmp).expect("load hive copies");
+    #[test]
+    fn offline_hives_end_to_end() {
+        let ctx = test_ctx("sysinfo-hive").scoped("reg");
+        let config = ctx.staging.join("fake_config");
+        fs::create_dir_all(&config).unwrap();
+        fake_system_hive(&config.join("SYSTEM"));
+        fake_software_hive(&config.join("SOFTWARE"));
+
+        let tmp = hive_scratch_dir(&ctx);
+        assert!(!tmp.starts_with(&ctx.staging), "{}", tmp.display());
+        let (mut roots, warnings) = Roots::offline(&ctx, &config, &tmp).expect("load hive copies");
+        assert!(tmp.join("SYSTEM").is_file());
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(roots.cs, "ControlSet002");
         let mut r = CollectorReport::default();
@@ -2380,6 +2648,10 @@ mod tests {
         );
         roots.release().expect("temp hive copies deleted");
         assert!(!tmp.exists(), "temp dir left behind");
+        assert!(
+            !tmp.parent().unwrap().exists(),
+            "empty scratch root left behind"
+        );
 
         let read = |rel: &str| -> Json {
             serde_json::from_str(
@@ -2443,10 +2715,401 @@ mod tests {
     #[test]
     fn offline_missing_hive_is_an_error_and_cleans_up() {
         let ctx = test_ctx("sysinfo-nohive");
-        let tmp = ctx.staging.join(HIVE_TMP_DIR);
-        assert!(Roots::offline(&ctx.staging.join("nothing"), &tmp).is_err());
+        let tmp = hive_scratch_dir(&ctx);
+        assert!(Roots::offline(&ctx, &ctx.staging.join("nothing"), &tmp).is_err());
         assert!(!tmp.exists());
+        assert!(!tmp.parent().unwrap().exists());
         let _ = fs::remove_dir_all(&ctx.staging);
+    }
+
+    // ---- --deep gating -----------------------------------------------------------------------
+
+    /// Unique temp path for a test (staging dirs and fake target roots).
+    fn unique_temp(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "crashlogs-test-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ))
+    }
+
+    /// A Ctx for `target` with `--deep` on or off (test_ctx is always live, no flags).
+    fn ctx_for(name: &str, target: Target, deep: bool) -> Ctx {
+        Ctx::new(Settings {
+            target: target.clone(),
+            detection: Detection {
+                target,
+                reason: "test".into(),
+                other_candidates: vec![],
+                winpe: false,
+                error: None,
+            },
+            days: 30,
+            since: Since::new(30),
+            flags: Flags {
+                deep,
+                ..Flags::default()
+            },
+            staging: unique_temp(name),
+            elevated: false,
+            winpe: false,
+            hostname: "TEST".into(),
+            host_windows_dir: crate::target::host_windows_dir(),
+            host_system32: crate::target::host_system32(),
+        })
+        .expect("ctx")
+    }
+
+    fn offline(root: &Path) -> Target {
+        Target::Offline {
+            root: root.to_path_buf(),
+        }
+    }
+
+    #[test]
+    fn deep_only_collectors_skip_without_deep() {
+        let root = unique_temp("deep-root");
+        let needs_deep = Applicability::Skip("needs --deep".into());
+        let cases = [
+            ("deep-l0", Target::Live, false),
+            ("deep-l1", Target::Live, true),
+            ("deep-o0", offline(&root), false),
+            ("deep-o1", offline(&root), true),
+        ];
+        for (name, target, deep) in cases {
+            let ctx = ctx_for(name, target, deep);
+            let off = ctx.target.is_offline();
+            let msinfo = Msinfo32.applies(&ctx);
+            let dism = DismOffline.applies(&ctx);
+            match (off, deep) {
+                (false, false) => {
+                    assert_eq!(msinfo, needs_deep);
+                    assert!(
+                        matches!(dism, Applicability::Skip(ref s) if s.starts_with("offline only"))
+                    );
+                }
+                (false, true) => {
+                    assert_eq!(msinfo, Applicability::Yes);
+                    assert!(matches!(dism, Applicability::Skip(_)));
+                }
+                (true, false) => {
+                    assert_eq!(msinfo, Applicability::Skip("offline".into()));
+                    assert_eq!(dism, needs_deep);
+                }
+                (true, true) => {
+                    assert_eq!(msinfo, Applicability::Skip("offline".into()));
+                    assert_eq!(dism, Applicability::Yes);
+                }
+            }
+            let _ = fs::remove_dir_all(&ctx.staging);
+        }
+    }
+
+    // ---- offline hotfixes from CBS ---------------------------------------------------------------
+
+    #[test]
+    fn cbs_package_shaping() {
+        let mut v = RegistryValues::new();
+        let (high, low) = filetime_halves(KB_INSTALL_TIME);
+        v.insert("Visibility".into(), json!(1));
+        v.insert("CurrentState".into(), json!(0x70));
+        v.insert("InstallTimeHigh".into(), json!(high));
+        v.insert("InstallTimeLow".into(), json!(low));
+        v.insert("InstallClient".into(), json!("UpdateAgentLCU"));
+        let row = shape_cbs_package(KB_PACKAGE, &v).unwrap();
+        assert_eq!(
+            row,
+            json!({
+                "HotFixID": "KB5043080",
+                "Description": "",
+                "InstalledOn": "2024-09-26",
+                "InstalledBy": "",
+                "Caption": "",
+                "PackageIdentity": KB_PACKAGE,
+                "State": "Installed",
+                "InstallTime": KB_INSTALL_TIME,
+                "InstallClient": "UpdateAgentLCU",
+                "Source": "CBS registry",
+            })
+        );
+        // Same keys as the live Get-HotFix rows.
+        for k in [
+            "HotFixID",
+            "Description",
+            "InstalledOn",
+            "InstalledBy",
+            "Caption",
+        ] {
+            assert!(row.get(k).is_some(), "{k}");
+        }
+        // Hidden component packages are dropped; no Visibility value is kept.
+        v.insert("Visibility".into(), json!(2));
+        assert!(shape_cbs_package(KB_PACKAGE, &v).is_none());
+        let mut bare = RegistryValues::new();
+        bare.insert("CurrentState".into(), json!(0x42));
+        let row = shape_cbs_package(UNICODE_PACKAGE, &bare).unwrap();
+        assert_eq!(row["State"], "Unknown (0x42)");
+        assert_eq!(row["HotFixID"], "");
+        assert_eq!(row["InstalledOn"], "");
+        assert_eq!(row["InstallTime"], "");
+        assert_eq!(cbs_state_name(0x50), "Superseded");
+        assert_eq!(cbs_state_name(0), "Not Present");
+        assert_eq!(filetime(0, 0), None);
+        assert_eq!(filetime(0, 1), None, "1601 is not a real install time");
+        assert_eq!(filetime(u64::MAX, u64::MAX), None, "beyond year 9999");
+    }
+
+    // ---- the Registry collector offline: CBS hotfixes, scratch dir, cleanup ----------------------
+
+    pub(super) type Hook = Box<dyn Fn(&str, &Ctx) -> Result<()>>;
+
+    thread_local! {
+        /// Fault injection for `super::test_hook` (per test thread).
+        pub(super) static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Clears the hook even if the test fails.
+    struct HookGuard;
+    impl HookGuard {
+        fn set(f: impl Fn(&str, &Ctx) -> Result<()> + 'static) -> HookGuard {
+            HOOK.with_borrow_mut(|h| *h = Some(Box::new(f)));
+            HookGuard
+        }
+    }
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            HOOK.with_borrow_mut(|h| *h = None);
+        }
+    }
+
+    /// A fake offline install (outside staging) and a Ctx targeting it.
+    struct OfflineFixture {
+        ctx: Ctx,
+        root: PathBuf,
+    }
+
+    impl OfflineFixture {
+        fn new(name: &str, deep: bool) -> OfflineFixture {
+            let root = unique_temp(&format!("{name}-root"));
+            let config = root.join(r"Windows\System32\config");
+            fs::create_dir_all(&config).unwrap();
+            fake_system_hive(&config.join("SYSTEM"));
+            fake_software_hive(&config.join("SOFTWARE"));
+            let ctx = ctx_for(name, offline(&root), deep).scoped("Registry and services");
+            OfflineFixture { ctx, root }
+        }
+
+        /// Asserts that no hive copy is left anywhere: neither in the scratch dir (gone, with
+        /// its root) nor anywhere in staging.
+        fn assert_clean(&self) {
+            let tmp = hive_scratch_dir(&self.ctx);
+            assert!(!tmp.exists(), "scratch dir left behind: {}", tmp.display());
+            assert!(!tmp.parent().unwrap().exists(), "scratch root left behind");
+            for (rel, _) in ctx::walk_files(&self.ctx.staging) {
+                let file = rel.rsplit('/').next().unwrap_or(&rel).to_ascii_uppercase();
+                assert!(
+                    !file.starts_with("SYSTEM") && !file.starts_with("SOFTWARE"),
+                    "hive copy in staging: {rel}"
+                );
+            }
+        }
+    }
+
+    impl Drop for OfflineFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.ctx.staging);
+            let _ = fs::remove_dir_all(&self.root);
+            if let Some(p) = hive_scratch_dir(&self.ctx).parent() {
+                let _ = fs::remove_dir_all(p);
+            }
+        }
+    }
+
+    /// While the hives are loaded, their copies are in the scratch dir, outside staging.
+    fn assert_copies_outside_staging(ctx: &Ctx) {
+        let tmp = hive_scratch_dir(ctx);
+        assert!(!tmp.starts_with(&ctx.staging), "{}", tmp.display());
+        assert_eq!(tmp.parent().unwrap().parent(), ctx.staging.parent());
+        assert!(tmp.join("SYSTEM").is_file() && tmp.join("SOFTWARE").is_file());
+    }
+
+    #[test]
+    fn offline_registry_collector_writes_cbs_hotfixes_and_cleans_up() {
+        let fx = OfflineFixture::new("sysinfo-cbs", false);
+        let seen = Rc::new(Cell::new(false));
+        let s = Rc::clone(&seen);
+        let _hook = HookGuard::set(move |point, ctx| {
+            if point == "registry:hives-loaded" {
+                assert_copies_outside_staging(ctx);
+                s.set(true);
+            }
+            Ok(())
+        });
+        let r = Registry.run(&fx.ctx).expect("collector ok");
+        assert!(seen.get(), "hook not reached");
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        fx.assert_clean();
+
+        let text = fs::read_to_string(staged(&fx.ctx, HOTFIXES_JSON)).expect("hotfixes.json");
+        let rows: Vec<Json> = serde_json::from_str(&text).unwrap();
+        assert_eq!(rows.len(), 3, "hidden package must be dropped: {rows:?}");
+        let by_id = |id: &str| {
+            rows.iter()
+                .find(|r| r["PackageIdentity"] == id)
+                .unwrap_or_else(|| panic!("{id} missing"))
+        };
+        let kb = by_id(KB_PACKAGE);
+        assert_eq!(
+            (
+                &kb["HotFixID"],
+                &kb["InstalledOn"],
+                &kb["State"],
+                &kb["InstallClient"]
+            ),
+            (
+                &json!("KB5043080"),
+                &json!("2024-09-26"),
+                &json!("Installed"),
+                &json!("UpdateAgentLCU")
+            )
+        );
+        assert_eq!(by_id(FOD_PACKAGE)["State"], "Superseded");
+        assert_eq!(by_id(UNICODE_PACKAGE)["State"], "Unknown (0x42)");
+        // The other registry outputs are still there.
+        assert!(staged(&fx.ctx, SERVICES_JSON).is_file());
+        assert!(
+            fx.ctx
+                .files_of("Registry and services")
+                .iter()
+                .any(|f| f.path == HOTFIXES_JSON)
+        );
+    }
+
+    #[test]
+    fn offline_registry_collector_with_deep_leaves_hotfixes_to_dism() {
+        let fx = OfflineFixture::new("sysinfo-cbs-deep", true);
+        Registry.run(&fx.ctx).expect("collector ok");
+        assert!(!staged(&fx.ctx, HOTFIXES_JSON).exists());
+        assert!(staged(&fx.ctx, SERVICES_JSON).is_file());
+        fx.assert_clean();
+    }
+
+    #[test]
+    fn offline_registry_collector_cleans_up_on_error() {
+        let fx = OfflineFixture::new("sysinfo-err", false);
+        let _hook = HookGuard::set(|point, ctx| {
+            if point == "registry:hives-loaded" {
+                assert_copies_outside_staging(ctx);
+                anyhow::bail!("injected failure");
+            }
+            Ok(())
+        });
+        let err = Registry.run(&fx.ctx).expect_err("injected failure");
+        assert!(format!("{err:#}").contains("injected failure"));
+        fx.assert_clean();
+    }
+
+    #[test]
+    fn offline_registry_collector_cleans_up_on_panic() {
+        let fx = OfflineFixture::new("sysinfo-panic", false);
+        let _hook = HookGuard::set(|point, ctx| {
+            if point == "registry:before-release" {
+                assert_copies_outside_staging(ctx);
+                panic!("injected panic");
+            }
+            Ok(())
+        });
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Registry.run(&fx.ctx)));
+        assert!(res.is_err(), "panic expected");
+        fx.assert_clean();
+    }
+
+    #[test]
+    fn offline_registry_collector_stops_and_cleans_up_when_cancelled() {
+        let fx = OfflineFixture::new("sysinfo-cancel", false);
+        let _hook = HookGuard::set(|point, ctx| {
+            if point == "registry:hives-loaded" {
+                ctx.cancel();
+            }
+            Ok(())
+        });
+        let r = Registry.run(&fx.ctx).expect("collector ok");
+        assert!(
+            r.notes.iter().any(|n| n.contains("cancelled")),
+            "{:?}",
+            r.notes
+        );
+        assert!(!staged(&fx.ctx, SERVICES_JSON).exists());
+        assert!(!staged(&fx.ctx, HOTFIXES_JSON).exists());
+        fx.assert_clean();
+        // Cancelled before loading: nothing is created at all.
+        let fx2 = OfflineFixture::new("sysinfo-cancel2", false);
+        fx2.ctx.cancel();
+        let mut r = CollectorReport::default();
+        assert!(open_roots(&fx2.ctx, &mut r).is_none());
+        fx2.assert_clean();
+    }
+
+    // ---- char safety -------------------------------------------------------------------------------
+
+    #[test]
+    fn non_ascii_text_is_handled_char_safely() {
+        let win = Path::new(r"E:\Windows");
+        let root = Path::new(r"E:\");
+        assert_eq!(
+            strip_args(r"C:\Programme\Größe ä\ü.exe -x"),
+            r"C:\Programme\Größe ä\ü.exe"
+        );
+        assert_eq!(strip_args("ä.exeü"), "ä.exeü");
+        assert_eq!(strip_args("日本.sys"), "日本.sys");
+        assert_eq!(
+            image_path_candidates(r"C:\Prögram\ä.exe", "s", 0x10, win, root, true),
+            vec![
+                PathBuf::from(r"E:\Prögram\ä.exe"),
+                PathBuf::from(r"C:\Prögram\ä.exe")
+            ]
+        );
+        // A non-ASCII first char is not a drive letter.
+        assert_eq!(
+            image_path_candidates("Ä:\\x.sys", "s", 1, win, root, true),
+            vec![PathBuf::from(r"E:\Windows\Ä:\x.sys")]
+        );
+        assert_eq!(
+            image_path_candidates(r"C:\", "s", 1, win, root, true),
+            vec![PathBuf::from(r"C:\")]
+        );
+        assert!(strip_prefix_ci("ä", r"\SystemRoot\").is_none());
+        assert_eq!(
+            strip_prefix_ci(r"\SYSTEMROOT\é", r"\SystemRoot\"),
+            Some("é")
+        );
+        assert_eq!(
+            expand_vars("%ü%\\%SystemRoot%\\é%", win, root),
+            r"%ü%\E:\Windows\é%"
+        );
+        assert_eq!(kb_of("ÄKB1234567Ü"), "KB1234567");
+        assert_eq!(kb_of("KBé"), "");
+        assert_eq!(kb_of("Paket-Größe"), "");
+        assert_eq!(
+            decode_clixml("<Objs><S S=\"Error\">ä_xé1_ü_x00E9_日</S></Objs>"),
+            "ä_xé1_üé日"
+        );
+        let long = CmdOutput {
+            status: Some(1),
+            stdout: "é".repeat(400),
+            stderr: String::new(),
+            timed_out: false,
+            duration: Duration::ZERO,
+        };
+        assert_eq!(summary_line(&long).chars().count(), 300);
+        assert!(same_dir(
+            Path::new(r"C:\WINDOWS\"),
+            Path::new(r"c:\Windows")
+        ));
+        assert_eq!(us_date_to_iso("٣/١/٢٠٢٤"), None);
     }
 
     #[test]
