@@ -4456,9 +4456,15 @@ fn smart_verdict(d: &Value, elevated: bool) -> SmartVerdict {
         }
         let wt = gu(n, "warning_temp_time_min").unwrap_or(0);
         let ct = gu(n, "critical_temp_time_min").unwrap_or(0);
-        if wt > 0 || ct > 0 {
+        // Lifetime counters: a few minutes over the limit is normal on healthy desktops, so
+        // only hours at the critical temperature are worth a warning.
+        if ct >= 60 {
             v.temp.push(format!(
                 "time over temperature limits (lifetime): {wt} min warning, {ct} min critical"
+            ));
+        } else if wt > 0 || ct > 0 {
+            info.push(format!(
+                "time over temperature limits (lifetime, normal if small): {wt} min warning, {ct} min critical"
             ));
         }
         info.push(format!(
@@ -7630,7 +7636,7 @@ mod tests {
         assert!(st.evidence.contains("SMART warning signs"), "{st:?}");
         assert!(st.evidence.contains("SATA CRC errors"), "{st:?}");
 
-        // Temperature lifetime counters alone: WARN in the check, but no storage suspect
+        // Small temperature lifetime counters alone: info only, no WARN and no storage suspect
         // (seen on a healthy desktop: a few minutes over the warning temperature).
         let s = smart_summary(
             vec![nvme_disk(
@@ -7639,7 +7645,7 @@ mod tests {
             )],
             true,
         );
-        assert_eq!(find(&s, "storage.smart").status, CheckStatus::Warn);
+        assert_eq!(find(&s, "storage.smart").status, CheckStatus::Ok);
         assert!(
             s.top_suspects.iter().all(|t| !t.title.contains("storage")),
             "{:?}",
