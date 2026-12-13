@@ -32,10 +32,7 @@ use crate::model::{
 };
 use crate::runner::{Applicability, Collector, CollectorReport};
 
-/// files.rs (not yet a `model` const). JSON array of [`FileInventoryEntry`] for every WER dump
-/// found (ReportArchive/ReportQueue `.dmp/.mdmp/.hdmp/.kdmp` and every profile's CrashDumps),
-/// whether or not it was copied. Same format as [`DUMP_INVENTORY_JSON`].
-pub const WER_DUMP_INVENTORY_JSON: &str = "wer/inventory.json";
+pub use crate::model::WER_INVENTORY_JSON as WER_DUMP_INVENTORY_JSON;
 
 const GB: u64 = 1024 * MB;
 

@@ -33,17 +33,7 @@ use crate::model::{
 };
 use crate::runner::{Applicability, Collector, CollectorReport};
 
-/// contract: boot.rs. [`SrtTrail`] as pretty JSON: `SrtTrail.txt` parsed into sessions.
-/// Only written when an SrtTrail file was copied (it may hold zero sessions if the file is
-/// empty or not in English).
-pub const SRT_SESSIONS_JSON: &str = "boot/srt_sessions.json";
-/// contract: boot.rs. Verbatim copy of `<system32>\Recovery\ReAgent.xml` of the target
-/// (WinRE configuration: `WinreLocation`, `ImageLocation`, `InstallState`), both modes.
-pub const REAGENT_XML: &str = "boot/ReAgent.xml";
-/// contract: boot.rs (offline only). `bcdedit /store <root>\Boot\BCD /enum all /v` when the
-/// target volume has its own BCD store (legacy BIOS/MBR installs without a separate system
-/// partition).
-pub const BCDEDIT_TARGET_STORE_TXT: &str = "boot/bcdedit_store_target_root.txt";
+pub use crate::model::{BCDEDIT_TARGET_STORE_TXT, REAGENT_XML, SRT_SESSIONS_JSON};
 
 /// Total cap for `logs/srt/`.
 const SRT_TOTAL_CAP: u64 = 50 * MB;

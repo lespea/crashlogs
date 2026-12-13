@@ -36,7 +36,7 @@ pub const EVENTS_RAW_DIR: &str = "events/raw";
 /// only events matching [`KEY_EVENT_FILTERS`] within `--days`, sorted by time ascending.
 pub const KEY_EVENTS_JSONL: &str = "events/key_events.jsonl";
 /// contract: eventlog.rs. Same events as text timeline, one event per line:
-/// `<time> <level> <provider> <event_id>: <message or data summary>`.
+/// `<time>  <level>  <provider>/<event_id>  <message, or key=value data when there is none>`.
 pub const KEY_EVENTS_TXT: &str = "events/key_events.txt";
 
 /// File name Windows itself uses for a channel's .evtx (`/` becomes `%4`), e.g.
@@ -59,6 +59,9 @@ pub const MEMORY_DMP: &str = "dumps/MEMORY.DMP";
 /// contract: files.rs. JSON array of [`FileInventoryEntry`] for every dump file found
 /// (minidumps, MEMORY.DMP, LiveKernelReports), whether or not it was copied.
 pub const DUMP_INVENTORY_JSON: &str = "dumps/inventory.json";
+/// contract: files.rs. JSON array of [`FileInventoryEntry`] for every WER dump found
+/// (ReportArchive/ReportQueue dumps and every profile's CrashDumps), copied or not.
+pub const WER_INVENTORY_JSON: &str = "wer/inventory.json";
 /// contract: files.rs. `ProgramData\Microsoft\Windows\WER\ReportArchive\**`.
 pub const WER_REPORT_ARCHIVE_DIR: &str = "wer/ReportArchive";
 /// contract: files.rs. `ProgramData\Microsoft\Windows\WER\ReportQueue\**`.
@@ -95,12 +98,24 @@ pub const PANTHER_DIR: &str = "logs/Panther";
 /// `run_cmd_to_file`. Offline the same command is run (WinRE sees the firmware's system
 /// store); boot.rs may add extra `/store` dumps as `boot/bcdedit_*.txt`.
 pub const BCDEDIT_ENUM_ALL_TXT: &str = "boot/bcdedit_enum_all.txt";
-/// contract: boot.rs. `reagentc /info` (offline: `reagentc /info /target <root>\Windows`).
+/// contract: boot.rs. `reagentc /info` (live only; offline see [`REAGENT_XML`]).
 pub const REAGENTC_INFO_TXT: &str = "boot/reagentc_info.txt";
-/// contract: boot.rs. JSON array of [`FileInventoryEntry`] for `bootstat.dat` (metadata only).
+/// contract: boot.rs. JSON array of [`FileInventoryEntry`] (metadata only) for `bootstat.dat`
+/// and the registry hive files (+ .LOG1/.LOG2, RegBack). `bytes == 0` means corruption only
+/// when `note` doesn't start with "not found" / "metadata unavailable:"; 0-byte RegBack is
+/// normal since Windows 10 1803.
 pub const BOOTSTAT_JSON: &str = "boot/bootstat.json";
 /// contract: boot.rs. `chkdsk <drive> /scan` output, only with `--deep`.
 pub const CHKDSK_SCAN_TXT: &str = "boot/chkdsk_scan.txt";
+/// contract: boot.rs. `collectors::boot::SrtTrail` as pretty JSON: `SrtTrail.txt` parsed into
+/// sessions. Only written when an SrtTrail file was copied (zero sessions if non-English).
+pub const SRT_SESSIONS_JSON: &str = "boot/srt_sessions.json";
+/// contract: boot.rs. Verbatim copy of the target's `<system32>\Recovery\ReAgent.xml`
+/// (WinRE configuration), both modes.
+pub const REAGENT_XML: &str = "boot/ReAgent.xml";
+/// contract: boot.rs (offline only). `bcdedit /store <root>\Boot\BCD /enum all /v` when the
+/// target volume has its own BCD store (legacy BIOS installs).
+pub const BCDEDIT_TARGET_STORE_TXT: &str = "boot/bcdedit_store_target_root.txt";
 
 // ---------------------------------------------------------------------------------------------
 // system/ (sysinfo.rs)
@@ -192,6 +207,8 @@ pub const REG_BIOS_JSON: &str = "registry/BIOS.json";
 /// contract: sysinfo.rs. [`RegistryValues`] of
 /// `SOFTWARE\Microsoft\Windows NT\CurrentVersion` (ProductName, CurrentBuild, UBR, ...).
 pub const REG_OS_VERSION_JSON: &str = "registry/CurrentVersion.json";
+/// contract: sysinfo.rs. [`RegistryValues`] of the target's ComputerName key (`ComputerName`).
+pub const REG_COMPUTER_NAME_JSON: &str = "registry/ComputerName.json";
 
 // ---------------------------------------------------------------------------------------------
 // Shared record types

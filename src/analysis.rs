@@ -26,16 +26,9 @@ use serde_json::{Map, Value};
 use crate::ctx::{Ctx, decode_text};
 use crate::model::{self, Manifest, SUMMARY_JSON, SUMMARY_TXT, Status as CollectorStatus};
 
-/// contract (boot.rs): parsed SrtTrail.txt, written only when SrtTrail.txt existed.
-/// `{"last_successful_boot": str|null, "repair_attempts": int|null, "sessions": [...]}`.
-/// TODO(integration): move to model.rs.
-pub const SRT_SESSIONS_JSON: &str = "boot/srt_sessions.json";
-/// contract (boot.rs): copy of `<system32>\Recovery\ReAgent.xml` (WinRE config, offline too).
-pub const REAGENT_XML: &str = "boot/ReAgent.xml";
-/// contract (files.rs): JSON array of FileInventoryEntry for WER report dumps + CrashDumps.
-pub const WER_INVENTORY_JSON: &str = "wer/inventory.json";
-/// contract (sysinfo.rs): RegistryValues of the target's ComputerName key.
-pub const REG_COMPUTER_NAME_JSON: &str = "registry/ComputerName.json";
+pub use crate::model::{
+    REAGENT_XML, REG_COMPUTER_NAME_JSON, SRT_SESSIONS_JSON, WER_INVENTORY_JSON,
+};
 /// Raw SrtTrail copy (fallback parse when srt_sessions.json is missing).
 const SRT_TRAIL_TXT: &str = "logs/srt/SrtTrail.txt";
 

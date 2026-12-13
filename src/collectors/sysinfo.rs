@@ -66,7 +66,7 @@ const POWERCFG_SLEEPSTUDY_HTML: &str = "system/powercfg_sleepstudy.html";
 const DISM_DRIVERS_TXT: &str = "system/dism_drivers.txt";
 const REG_WER_JSON: &str = "registry/WER.json";
 const REG_RUN_JSON: &str = "registry/Run.json";
-const REG_COMPUTER_NAME_JSON: &str = "registry/ComputerName.json";
+use crate::model::REG_COMPUTER_NAME_JSON;
 const REG_SESSION_MANAGER_JSON: &str = "registry/SessionManager.json";
 /// Temp dir (inside staging) for the offline hive copies; removed before the collector ends.
 const HIVE_TMP_DIR: &str = "_sysinfo_hive_tmp";
