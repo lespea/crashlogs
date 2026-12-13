@@ -2180,7 +2180,11 @@ fn check_winre_bcd(i: &Inputs, _f: &Facts) -> CheckResult {
     }
     if let Ok(t) = &i.bcdedit {
         let low = t.to_ascii_lowercase();
-        if low.contains("could not be opened") || low.contains("cannot find the") {
+        if low.contains("access is denied") || low.contains("elevated") {
+            // Not elevated: says nothing about the BCD itself.
+            r.push("bcdedit: access denied (not run as administrator); BCD not checked");
+            parts.push("BCD not checked (needs admin)".into());
+        } else if low.contains("could not be opened") || low.contains("cannot find the") {
             r.raise(CheckStatus::Bad);
             r.push("bcdedit: the boot configuration data store could not be opened (BCD missing/corrupt)");
             parts.push("BCD unreadable".into());
@@ -5811,6 +5815,20 @@ mod tests {
 
     fn day(d: u32, h: u32) -> String {
         format!("2026-12-{d:02}T{h:02}:00:00.000Z")
+    }
+
+    #[test]
+    fn bcdedit_access_denied_is_not_corruption() {
+        let denied = "The boot configuration data store could not be opened.\nAccess is denied.\n";
+        let i = load(&[(model::BCDEDIT_ENUM_ALL_TXT, denied.to_string())], false);
+        let r = check_winre_bcd(&i, &Facts::default());
+        assert_ne!(r.status, CheckStatus::Bad, "{r:?}");
+        let corrupt = "The boot configuration data store could not be opened.\nThe system cannot find the file specified.\n";
+        let i = load(&[(model::BCDEDIT_ENUM_ALL_TXT, corrupt.to_string())], false);
+        assert_eq!(
+            check_winre_bcd(&i, &Facts::default()).status,
+            CheckStatus::Bad
+        );
     }
 
     fn find<'a>(s: &'a Summary, id: &str) -> &'a CheckResult {
