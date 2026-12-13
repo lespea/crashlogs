@@ -2098,6 +2098,25 @@ fn data_gaps(i: &Inputs) -> Vec<String> {
             i.events_malformed
         ));
     }
+    // A key_events.jsonl that exists may still be partial: say so, so "no BSODs" etc. are read
+    // as "none found in what was collected", not "none happened".
+    if let Some(c) = i.env.collectors.iter().find(|c| c.name == "Key events") {
+        let partial = c.warnings.iter().find(|w| {
+            let w = w.to_ascii_lowercase();
+            w.contains("soft deadline") || w.contains("access denied") || w.contains("not read")
+        });
+        match c.status.as_str() {
+            "fail" | "timeout" => g.push(format!(
+                "key events: collector {}; crash/hardware history below may be incomplete",
+                c.status
+            )),
+            _ if partial.is_some() => g.push(format!(
+                "key events: partial ({}); crash/hardware history below may be incomplete",
+                partial.map(String::as_str).unwrap_or_default()
+            )),
+            _ => {}
+        }
+    }
     let cim_missing = i.cim.values().filter(|c| c.is_err()).count();
     if cim_missing == i.cim.len() && !i.cim.is_empty() {
         g.push(if i.env.offline {
@@ -6437,6 +6456,28 @@ mod tests {
 
     fn day(d: u32, h: u32) -> String {
         format!("2026-12-{d:02}T{h:02}:00:00.000Z")
+    }
+
+    #[test]
+    fn partial_key_events_is_a_data_gap() {
+        let mut i = load(&[], false);
+        i.env.collectors.push(CollectorInfo {
+            name: "Key events".into(),
+            status: "warn".into(),
+            error: None,
+            warnings: vec!["soft deadline reached: skipped Application".into()],
+        });
+        assert!(
+            data_gaps(&i).iter().any(|g| g.contains("partial")),
+            "{:?}",
+            data_gaps(&i)
+        );
+        i.env.collectors.last_mut().unwrap().status = "timeout".into();
+        assert!(
+            data_gaps(&i)
+                .iter()
+                .any(|g| g.contains("collector timeout"))
+        );
     }
 
     #[test]

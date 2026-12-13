@@ -248,7 +248,10 @@ fn with_big_stack<T: Send>(f: impl FnOnce() -> T + Send) -> Option<T> {
     let joined = thread::scope(|s| {
         // "collector:" prefix: the runner's panic hook treats it as a collector thread.
         thread::Builder::new()
-            .name("collector:Key events (evtx parser)".into())
+            .name(format!(
+                "{}Key events (evtx parser)",
+                crate::runner::THREAD_PREFIX
+            ))
             .stack_size(PARSER_STACK_BYTES)
             .spawn_scoped(s, f)
             .ok()
@@ -269,6 +272,10 @@ struct RawEventLogs;
 impl Collector for RawEventLogs {
     fn name(&self) -> &'static str {
         "Event logs (raw)"
+    }
+    /// Rough typical run time; the runner starts the longest first.
+    fn expected(&self) -> Duration {
+        Duration::from_secs(15)
     }
 
     fn budget(&self) -> Duration {
@@ -509,6 +516,10 @@ struct KeyEvents;
 impl Collector for KeyEvents {
     fn name(&self) -> &'static str {
         "Key events"
+    }
+    /// Rough typical run time; the runner starts the longest first.
+    fn expected(&self) -> Duration {
+        Duration::from_secs(12)
     }
 
     fn budget(&self) -> Duration {

@@ -1730,10 +1730,16 @@ pub(crate) mod tests {
         assert_eq!(handed.len(), 1);
         assert!(a.is_sealed() && !b.is_sealed());
         let e = a.path("a/two.txt").unwrap_err();
-        assert!(format!("{e:#}").contains("handed to the archive writer"), "{e:#}");
+        assert!(
+            format!("{e:#}").contains("handed to the archive writer"),
+            "{e:#}"
+        );
         assert!(a.dir("a/d").is_err());
         assert!(a.write_text("a/three.txt", "3").is_err());
-        assert!(a.copy_capped(&src, "a/src.bin", CopyLimits::UNLIMITED).is_err());
+        assert!(
+            a.copy_capped(&src, "a/src.bin", CopyLimits::UNLIMITED)
+                .is_err()
+        );
         assert!(a.scratch_dir("x").is_err());
         assert!(!root.staging.join(r"a\src.bin").exists());
         // Other scopes still work.
@@ -1788,7 +1794,11 @@ pub(crate) mod tests {
         // 50 bytes left: big (80) is skipped with the phrase, small (50) fits.
         assert_eq!(t.copied.len(), 1, "{t:?}");
         assert_eq!(t.skipped.len(), 1, "{t:?}");
-        assert!(t.skipped[0].1.starts_with("skipped: staging budget exhausted"));
+        assert!(
+            t.skipped[0]
+                .1
+                .starts_with("skipped: staging budget exhausted")
+        );
         assert!(t.failed.is_empty());
 
         // The archive writer deleting files gives the bytes back.
@@ -1810,7 +1820,12 @@ pub(crate) mod tests {
         assert!(format!("{e}").contains("not available"));
         assert!(ctx.tool("definitely-not-a-tool-xyz").is_absolute());
         let e = ctx
-            .run_cmd("x", "definitely-not-a-tool-xyz", &["/?"], Duration::from_secs(5))
+            .run_cmd(
+                "x",
+                "definitely-not-a-tool-xyz",
+                &["/?"],
+                Duration::from_secs(5),
+            )
             .unwrap_err();
         assert!(format!("{e:#}").contains("not available"), "{e:#}");
         let _ = fs::remove_dir_all(&ctx.staging);

@@ -199,6 +199,10 @@ impl Collector for CrashDumps {
     fn name(&self) -> &'static str {
         CRASH_DUMPS
     }
+    /// Rough typical run time; the runner starts the longest first.
+    fn expected(&self) -> Duration {
+        Duration::from_secs(50)
+    }
 
     fn budget(&self) -> Duration {
         Duration::from_secs(900)
@@ -318,6 +322,10 @@ impl Collector for FullMemoryDump {
     fn name(&self) -> &'static str {
         FULL_MEMORY_DUMP
     }
+    /// Rough typical run time; the runner starts the longest first.
+    fn expected(&self) -> Duration {
+        Duration::from_secs(300)
+    }
 
     fn applies(&self, ctx: &Ctx) -> Applicability {
         if ctx.flags.include_full_dump {
@@ -403,6 +411,10 @@ struct Wer {
 impl Collector for Wer {
     fn name(&self) -> &'static str {
         WER
+    }
+    /// Rough typical run time; the runner starts the longest first.
+    fn expected(&self) -> Duration {
+        Duration::from_secs(30)
     }
 
     /// Up to [`ORDER_MAX_WAIT`] waiting for "Crash dumps", then its own copying.
@@ -642,6 +654,10 @@ struct Logs {
 impl Collector for Logs {
     fn name(&self) -> &'static str {
         LOGS
+    }
+    /// Rough typical run time; the runner starts the longest first.
+    fn expected(&self) -> Duration {
+        Duration::from_secs(5)
     }
 
     fn budget(&self) -> Duration {

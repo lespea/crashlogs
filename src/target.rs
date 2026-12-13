@@ -294,7 +294,10 @@ fn volume_fs_name_now(path: &Path) -> Option<String> {
             Some(&mut fs_name),
         )
         .ok()?;
-        let n = fs_name.iter().position(|&c| c == 0).unwrap_or(fs_name.len());
+        let n = fs_name
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(fs_name.len());
         Some(String::from_utf16_lossy(&fs_name[..n]))
     }
 }
@@ -532,7 +535,11 @@ pub fn staging_candidates(det: &Detection, out_dir: &Path) -> Vec<StagingCandida
     if !(det.target.is_offline() || det.winpe) {
         return vec![
             cand(std::env::temp_dir(), false, "%TEMP%"),
-            cand(out_dir.to_path_buf(), true, "next to the output (%TEMP% not writable)"),
+            cand(
+                out_dir.to_path_buf(),
+                true,
+                "next to the output (%TEMP% not writable)",
+            ),
         ];
     }
     let pe_drive = if det.winpe {
@@ -557,7 +564,11 @@ pub fn staging_candidates(det: &Detection, out_dir: &Path) -> Vec<StagingCandida
         if drive_letter(out_dir) == Some(letter) || !probe_writable(&root) {
             continue;
         }
-        v.push(cand(root, true, "a writable drive that is not the offline target"));
+        v.push(cand(
+            root,
+            true,
+            "a writable drive that is not the offline target",
+        ));
     }
     let tmp = std::env::temp_dir();
     let t = tmp.clone();

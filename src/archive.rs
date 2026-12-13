@@ -71,7 +71,9 @@ impl Default for WriterOptions {
 
 /// Half the CPUs (1..=8): leave room for the collectors on a struggling PC.
 pub fn default_workers() -> u32 {
-    let n = thread::available_parallelism().map(|n| n.get()).unwrap_or(2) as u32;
+    let n = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2) as u32;
     (n / 2).clamp(1, 8)
 }
 
@@ -344,7 +346,9 @@ impl Writer {
         let file = match open_shared(&abs) {
             Ok(f) => f,
             Err(e) => {
-                self.st.skipped.push((rel.into(), format!("not archived: {e}")));
+                self.st
+                    .skipped
+                    .push((rel.into(), format!("not archived: {e}")));
                 return;
             }
         };
@@ -357,7 +361,9 @@ impl Writer {
                 return;
             }
             Err(e) => {
-                self.st.skipped.push((rel.into(), format!("not archived: {e}")));
+                self.st
+                    .skipped
+                    .push((rel.into(), format!("not archived: {e}")));
                 return;
             }
         };
@@ -409,8 +415,17 @@ impl Writer {
         }
     }
 
-    fn append_one(&mut self, rel: &str, file: File, len: u64, mtime: u64) -> io::Result<Option<String>> {
-        let part = self.part.as_mut().ok_or_else(|| io::Error::other("no open part"))?;
+    fn append_one(
+        &mut self,
+        rel: &str,
+        file: File,
+        len: u64,
+        mtime: u64,
+    ) -> io::Result<Option<String>> {
+        let part = self
+            .part
+            .as_mut()
+            .ok_or_else(|| io::Error::other("no open part"))?;
         let mut header = header(len, mtime);
         let mut pad = PadTo::new(BufReader::with_capacity(1 << 20, file).take(len), len);
         part.tar.append_data(&mut header, rel, &mut pad)?;
@@ -422,7 +437,13 @@ impl Writer {
     }
 
     /// Store a file that can't fit in one part as pieces, each fitting an empty part.
-    fn append_split(&mut self, rel: &str, file: File, len: u64, mtime: u64) -> io::Result<Option<String>> {
+    fn append_split(
+        &mut self,
+        rel: &str,
+        file: File,
+        len: u64,
+        mtime: u64,
+    ) -> io::Result<Option<String>> {
         let max = self.opts.max_part_bytes.unwrap_or(u64::MAX);
         let piece = ((max.saturating_sub(2 * PART_MARGIN) * 127 / 128).saturating_sub(8192) / 512
             * 512)
@@ -433,7 +454,10 @@ impl Writer {
         for k in 0..n {
             let plen = piece.min(len - k * piece);
             self.ensure_room(entry_bound(plen))?;
-            let part = self.part.as_mut().ok_or_else(|| io::Error::other("no open part"))?;
+            let part = self
+                .part
+                .as_mut()
+                .ok_or_else(|| io::Error::other("no open part"))?;
             let name = format!("{rel}{SPLIT_MARKER}{:03}", k + 1);
             let mut header = header(plen, mtime);
             // After a read error the file position is unknown: zeros from then on.
@@ -582,7 +606,11 @@ impl Writer {
             .map(|p| fs::metadata(p).map(|m| m.len()).unwrap_or(0))
             .sum();
         Ok(ArchiveInfo {
-            path: self.finished.first().cloned().unwrap_or_else(|| self.dest.clone()),
+            path: self
+                .finished
+                .first()
+                .cloned()
+                .unwrap_or_else(|| self.dest.clone()),
             bytes,
             files: status.files,
             input_bytes: status.input_bytes,
@@ -734,7 +762,12 @@ fn ordered_files(staging: &Path) -> Vec<String> {
     all
 }
 
-fn write_list(staging: &Path, dest: &Path, opts: WriterOptions, files: Vec<String>) -> Result<ArchiveInfo> {
+fn write_list(
+    staging: &Path,
+    dest: &Path,
+    opts: WriterOptions,
+    files: Vec<String>,
+) -> Result<ArchiveInfo> {
     let (rest, finals): (Vec<String>, Vec<String>) = files
         .into_iter()
         .partition(|r| !FINAL_ENTRIES.contains(&r.as_str()));
@@ -968,7 +1001,11 @@ fn join_split_pieces(dir: &Path, rep: &mut UnpackReport) {
             .unwrap_or(&target)
             .to_string_lossy()
             .replace('\\', "/");
-        if pieces.iter().enumerate().any(|(i, (n, _))| *n != i as u32 + 1) {
+        if pieces
+            .iter()
+            .enumerate()
+            .any(|(i, (n, _))| *n != i as u32 + 1)
+        {
             rep.errors.push(format!(
                 "{rel}: some split pieces are missing (are all part files present?); pieces kept"
             ));
@@ -992,7 +1029,9 @@ fn join_split_pieces(dir: &Path, rep: &mut UnpackReport) {
                 }
                 rep.joined.push(rel);
             }
-            Err(e) => rep.errors.push(format!("{rel}: joining pieces failed: {e}")),
+            Err(e) => rep
+                .errors
+                .push(format!("{rel}: joining pieces failed: {e}")),
         }
     }
 }
@@ -1262,7 +1301,11 @@ pub(crate) mod tests {
         assert!(!out.join("link.txt").exists());
         assert!(!root.join("escape.txt").exists());
         assert_eq!(rep.skipped.len(), 2, "{:?}", rep.skipped);
-        assert!(rep.skipped.iter().any(|(p, why)| p == "link.txt" && why.contains("Symlink")));
+        assert!(
+            rep.skipped
+                .iter()
+                .any(|(p, why)| p == "link.txt" && why.contains("Symlink"))
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1282,7 +1325,11 @@ pub(crate) mod tests {
             max_total_bytes: 100_000,
         };
         let info = write_list(&staging, &dest, opts, ordered_files(&staging)).unwrap();
-        assert!(info.skipped.iter().any(|(r, why)| r == "big/a.bin" && why.contains("cap")));
+        assert!(
+            info.skipped
+                .iter()
+                .any(|(r, why)| r == "big/a.bin" && why.contains("cap"))
+        );
         assert_eq!(entry_names(&dest), ["small.json", SUMMARY_TXT]);
 
         let min = root.join("c-minimal.tar.zst");

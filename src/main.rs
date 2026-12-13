@@ -215,11 +215,9 @@ fn collect(cli: &Cli) -> (ExitCode, Option<Detection>) {
     };
     let file_name = archive::archive_file_name(&host_part, &stamp);
     let output_fs = target::volume_fs_name(&out.dir);
-    let max_part = cli.max_part_bytes.or_else(|| {
-        output_fs
-            .as_deref()
-            .and_then(target::max_part_bytes_for_fs)
-    });
+    let max_part = cli
+        .max_part_bytes
+        .or_else(|| output_fs.as_deref().and_then(target::max_part_bytes_for_fs));
     let opts = WriterOptions {
         level: cli.level,
         workers: archive::default_workers(),
@@ -259,12 +257,8 @@ fn collect(cli: &Cli) -> (ExitCode, Option<Detection>) {
             None => held.push(batch),
         }
     };
-    let (mut entries, detached) = runner::run_streaming(
-        &ctx,
-        collectors::all(),
-        cli.jobs as usize,
-        &mut on_done,
-    );
+    let (mut entries, detached) =
+        runner::run_streaming(&ctx, collectors::all(), cli.jobs as usize, &mut on_done);
     runner::fill_files(&ctx, &mut entries);
 
     let mut manifest = Manifest {
@@ -464,7 +458,9 @@ fn collect(cli: &Cli) -> (ExitCode, Option<Detection>) {
                         std::slice::from_ref(&info.path),
                         info.bytes,
                         t0.elapsed(),
-                        Some("Only a small fallback archive could be written (summary, manifest, logs)."),
+                        Some(
+                            "Only a small fallback archive could be written (summary, manifest, logs).",
+                        ),
                     );
                 }
                 None => errln!("The fallback archive could not be written either."),

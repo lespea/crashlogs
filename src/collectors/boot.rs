@@ -512,6 +512,10 @@ impl Collector for BootFiles {
     fn name(&self) -> &'static str {
         "Boot and Startup Repair"
     }
+    /// Rough typical run time; the runner starts the longest first.
+    fn expected(&self) -> Duration {
+        Duration::from_secs(2)
+    }
 
     fn budget(&self) -> Duration {
         Duration::from_secs(300)
@@ -911,6 +915,10 @@ impl Collector for BootConfig {
     fn name(&self) -> &'static str {
         "Boot config (bcdedit, reagentc)"
     }
+    /// Rough typical run time; the runner starts the longest first.
+    fn expected(&self) -> Duration {
+        Duration::from_secs(3)
+    }
 
     fn budget(&self) -> Duration {
         BCDEDIT_TIMEOUT * 2 + REAGENTC_TIMEOUT + Duration::from_secs(30)
@@ -1046,7 +1054,7 @@ impl Drop for ScratchDir {
 /// Create an empty scratch directory for the BCD copy. It must NOT be under `ctx.staging`
 /// (the hive copy must never be archived) and should not be on the target: `%TEMP%` first
 /// (the RAM disk in WinRE), else a sibling of the staging directory.
-// TODO(integrator): switch to `ctx.scratch_dir` once it exists.
+/// The shared per-run scratch root (which main deletes at exit) is tried first.
 fn bcd_scratch_dir(ctx: &Ctx) -> io::Result<ScratchDir> {
     let unique = format!(
         "crashlogs-bcd-{}-{}",
@@ -1056,7 +1064,10 @@ fn bcd_scratch_dir(ctx: &Ctx) -> io::Result<ScratchDir> {
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     );
-    let mut candidates = vec![std::env::temp_dir().join(&unique)];
+    let mut candidates = vec![
+        ctx.scratch_root().join(&unique),
+        std::env::temp_dir().join(&unique),
+    ];
     if let Some(parent) = ctx.staging.parent() {
         candidates.push(parent.join(&unique));
     }
@@ -1238,6 +1249,10 @@ fn disk_check_commands(letter: char) -> Vec<DiskCommand> {
 impl Collector for DiskCheck {
     fn name(&self) -> &'static str {
         "Disk check (read-only chkdsk, fsutil)"
+    }
+    /// Rough typical run time; the runner starts the longest first.
+    fn expected(&self) -> Duration {
+        Duration::from_secs(600)
     }
 
     fn applies(&self, ctx: &Ctx) -> Applicability {

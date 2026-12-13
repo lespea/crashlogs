@@ -260,7 +260,9 @@ impl Detached {
         let mut rest: Vec<_> = self.pending.drain().collect();
         rest.sort_by_key(|(i, _)| *i);
         for (i, (name, started)) in rest {
-            let Some(e) = entries.get_mut(i) else { continue };
+            let Some(e) = entries.get_mut(i) else {
+                continue;
+            };
             let msg = format!(
                 "still running after {:.0}s when the run ended; its files were archived as they were (possibly incomplete)",
                 started.elapsed().as_secs_f64()
@@ -703,7 +705,11 @@ mod tests {
             *track.started.lock().unwrap(),
             ["longer", "long", "mid", "tie-a", "tie-b", "short"]
         );
-        assert_eq!(track.max.load(Ordering::SeqCst), 2, "cap of 2 not respected");
+        assert_eq!(
+            track.max.load(Ordering::SeqCst),
+            2,
+            "cap of 2 not respected"
+        );
         assert_eq!(done.len(), 6);
         // Default expected(): slow ⇒ budget/4, otherwise 1s.
         assert_eq!(
@@ -773,12 +779,10 @@ mod tests {
         use crate::model::{self, FINAL_ENTRIES};
         install_panic_hook();
         let ctx = crate::ctx::tests::test_ctx("stream");
-        let dest = ctx
-            .staging
-            .with_file_name(format!(
-                "{}-out.tar.zst",
-                ctx.staging.file_name().unwrap().to_string_lossy()
-            ));
+        let dest = ctx.staging.with_file_name(format!(
+            "{}-out.tar.zst",
+            ctx.staging.file_name().unwrap().to_string_lossy()
+        ));
         let removed = Arc::new(Mutex::new(Vec::<String>::new()));
         let r2 = Arc::clone(&removed);
         let rctx = ctx.clone();
@@ -814,8 +818,25 @@ mod tests {
             })
         };
         let cs = vec![
-            s("big", 100, 20_000, &[("dumps/big.bin", 2 << 20), ("system/cim/Win32_BIOS.json", 10)], None, 0),
-            s("slow", 5000, 20_000, &[("slow/before.txt", 10)], Some("dumps/big.bin"), 0),
+            s(
+                "big",
+                100,
+                20_000,
+                &[
+                    ("dumps/big.bin", 2 << 20),
+                    ("system/cim/Win32_BIOS.json", 10),
+                ],
+                None,
+                0,
+            ),
+            s(
+                "slow",
+                5000,
+                20_000,
+                &[("slow/before.txt", 10)],
+                Some("dumps/big.bin"),
+                0,
+            ),
             s("hang", 9000, 700, &[("hang/early.txt", 10)], None, 3_000),
         ];
         let mut on_done = |e: &CollectorEntry, complete: bool| {
@@ -851,13 +872,17 @@ mod tests {
         actx.write_text(model::SUMMARY_JSON, "{}").unwrap();
         ctx.cancel();
         detached.settle(&ctx, Duration::from_millis(200), &mut entries, &mut on_done);
-        assert!(entries[2].warnings.iter().any(|w| w.contains("possibly incomplete")));
         assert!(
             entries[2]
-                .files
+                .warnings
                 .iter()
-                .all(|f| f.note.as_deref().is_some_and(|n| n.starts_with("possibly incomplete")))
+                .any(|w| w.contains("possibly incomplete"))
         );
+        assert!(entries[2].files.iter().all(|f| {
+            f.note
+                .as_deref()
+                .is_some_and(|n| n.starts_with("possibly incomplete"))
+        }));
         let st = writer.sync();
         assert!(st.failed.is_none());
         ctx.write_text(model::MANIFEST_JSON, "{}").unwrap();
@@ -876,7 +901,12 @@ mod tests {
         });
         let info = writer.finish().unwrap();
         let names = crate::archive::tests::entry_names(&info.path);
-        let pos = |n: &str| names.iter().position(|x| x == n).unwrap_or_else(|| panic!("{n} missing: {names:?}"));
+        let pos = |n: &str| {
+            names
+                .iter()
+                .position(|x| x == n)
+                .unwrap_or_else(|| panic!("{n} missing: {names:?}"))
+        };
         // Streamed in finishing order, timed-out collector after, final four last.
         assert!(pos("dumps/big.bin") < pos("slow/after.txt"));
         assert!(pos("slow/after.txt") < pos("hang/early.txt"));
@@ -886,7 +916,12 @@ mod tests {
         // The detached thread wakes up after sealing: it can't write any more.
         thread::sleep(Duration::from_millis(3_500));
         assert!(!ctx.staging.join(r"hang\late.txt").exists());
-        assert!(removed.lock().unwrap().contains(&"dumps/big.bin".to_string()));
+        assert!(
+            removed
+                .lock()
+                .unwrap()
+                .contains(&"dumps/big.bin".to_string())
+        );
         let _ = std::fs::remove_dir_all(&ctx.staging);
         let _ = std::fs::remove_file(&info.path);
     }

@@ -89,24 +89,14 @@ const REG_SESSION_MANAGER_JSON: &str = "registry/SessionManager.json";
 /// cleanup fails or the collector is abandoned on timeout. Created and deleted by [`Roots`].
 /// (Kept in this one function so it can be swapped for a shared `ctx.scratch_dir()`.)
 fn hive_scratch_dir(ctx: &Ctx) -> PathBuf {
-    let name = ctx
-        .staging
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "crashlogs".into());
-    let parent = ctx
-        .staging
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(std::env::temp_dir);
-    parent
-        .join(format!("{name}{SCRATCH_SUFFIX}"))
-        .join("sysinfo-hives")
+    // The shared per-run scratch root (sibling of staging, never archived); main deletes it
+    // at exit, so even a hive copy left by an abandoned (timed-out) collector is removed.
+    ctx.scratch_root().join("sysinfo-hives")
 }
 
-/// Suffix of the scratch root made by [`hive_scratch_dir`]; [`Roots::release`] removes a
-/// parent with this suffix once it is empty.
-const SCRATCH_SUFFIX: &str = "-scratch";
+/// Suffix of the shared scratch root (`Ctx::scratch_root`, `<staging>.scratch`);
+/// [`Roots::release`] removes that parent once it is empty (main removes it at exit anyway).
+const SCRATCH_SUFFIX: &str = ".scratch";
 
 pub fn collectors() -> Vec<Box<dyn Collector>> {
     vec![
@@ -162,7 +152,10 @@ fn par_for_each<T: Sync>(items: &[T], workers: usize, f: impl Fn(&T) + Sync) {
         let mut spawned = 0;
         for n in 0..workers.clamp(1, items.len().max(1)) {
             if thread::Builder::new()
-                .name(format!("collector:sysinfo-worker-{n}"))
+                .name(format!(
+                    "{}sysinfo-worker-{n}",
+                    crate::runner::THREAD_PREFIX
+                ))
                 .spawn_scoped(s, work)
                 .is_ok()
             {
@@ -352,6 +345,10 @@ impl Collector for Commands {
     fn name(&self) -> &'static str {
         "System commands"
     }
+    /// Rough typical run time; the runner starts the longest first.
+    fn expected(&self) -> Duration {
+        Duration::from_secs(20)
+    }
     fn applies(&self, ctx: &Ctx) -> Applicability {
         Applicability::live_only(ctx)
     }
@@ -420,6 +417,10 @@ struct PowerDeep;
 impl Collector for PowerDeep {
     fn name(&self) -> &'static str {
         "Power diagnostics (--deep)"
+    }
+    /// Rough typical run time; the runner starts the longest first.
+    fn expected(&self) -> Duration {
+        Duration::from_secs(90)
     }
     fn applies(&self, ctx: &Ctx) -> Applicability {
         live_deep_only(ctx)
@@ -496,6 +497,10 @@ impl Collector for Msinfo32 {
     fn name(&self) -> &'static str {
         "msinfo32"
     }
+    /// Rough typical run time; the runner starts the longest first.
+    fn expected(&self) -> Duration {
+        Duration::from_secs(110)
+    }
     fn applies(&self, ctx: &Ctx) -> Applicability {
         live_deep_only(ctx)
     }
@@ -521,6 +526,10 @@ struct Dxdiag;
 impl Collector for Dxdiag {
     fn name(&self) -> &'static str {
         "dxdiag"
+    }
+    /// Rough typical run time; the runner starts the longest first.
+    fn expected(&self) -> Duration {
+        Duration::from_secs(45)
     }
     fn applies(&self, ctx: &Ctx) -> Applicability {
         Applicability::live_only(ctx)
@@ -665,6 +674,10 @@ impl Collector for Cim {
     fn name(&self) -> &'static str {
         "CIM/WMI"
     }
+    /// Rough typical run time; the runner starts the longest first.
+    fn expected(&self) -> Duration {
+        Duration::from_secs(15)
+    }
     fn applies(&self, ctx: &Ctx) -> Applicability {
         Applicability::live_only(ctx)
     }
@@ -765,6 +778,10 @@ struct RegExports;
 impl Collector for RegExports {
     fn name(&self) -> &'static str {
         "Registry exports"
+    }
+    /// Rough typical run time; the runner starts the longest first.
+    fn expected(&self) -> Duration {
+        Duration::from_secs(2)
     }
     fn applies(&self, ctx: &Ctx) -> Applicability {
         Applicability::live_only(ctx)
@@ -1912,6 +1929,10 @@ impl Collector for Registry {
     fn name(&self) -> &'static str {
         "Registry and services"
     }
+    /// Rough typical run time; the runner starts the longest first.
+    fn expected(&self) -> Duration {
+        Duration::from_secs(5)
+    }
     fn budget(&self) -> Duration {
         Duration::from_secs(300)
     }
@@ -1928,7 +1949,7 @@ impl Collector for Registry {
                 None
             } else {
                 thread::Builder::new()
-                    .name("collector:sysinfo-scm".into())
+                    .name(format!("{}sysinfo-scm", crate::runner::THREAD_PREFIX))
                     .spawn_scoped(s, || query_scm(ctx))
                     .ok()
             };
@@ -2165,6 +2186,10 @@ struct DismOffline;
 impl Collector for DismOffline {
     fn name(&self) -> &'static str {
         "DISM offline image"
+    }
+    /// Rough typical run time; the runner starts the longest first.
+    fn expected(&self) -> Duration {
+        Duration::from_secs(180)
     }
     fn applies(&self, ctx: &Ctx) -> Applicability {
         if !ctx.target.is_offline() {
