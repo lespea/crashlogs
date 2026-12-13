@@ -2087,6 +2087,15 @@ pub fn analyze(i: &Inputs) -> Summary {
     }
 }
 
+/// Files under System32\config that are normally 0 bytes: RegBack copies (not filled since
+/// Windows 10 1803) and hive transaction logs (`.LOG1`/`.LOG2`, emptied after each flush; on a
+/// healthy PC many are 0 bytes). Only an empty base hive (SYSTEM, SOFTWARE, ...) or an empty
+/// bootstat.dat indicates damage.
+fn zero_bytes_is_normal(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    p.contains("regback") || p.ends_with(".log1") || p.ends_with(".log2") || p.ends_with(".log")
+}
+
 fn data_gaps(i: &Inputs) -> Vec<String> {
     let mut g = Vec::new();
     if let Err(e) = &i.events {
@@ -2335,7 +2344,8 @@ fn check_bootstat(i: &Inputs, _f: &Facts) -> CheckResult {
         if meta_unavail {
             unavailable += 1;
         }
-        let regback = path_l.contains("regback");
+        // RegBack copies and hive transaction logs are legitimately empty.
+        let regback = zero_bytes_is_normal(&path_l);
         let mut flags: Vec<String> = Vec::new();
         let mut sev = CheckStatus::Ok;
         if !not_found && !meta_unavail && e.bytes == Some(0) && !regback {
@@ -5568,7 +5578,7 @@ pub fn suspects(i: &Inputs, f: &Facts) -> (Vec<Suspect>, Vec<String>) {
                 e.bytes == Some(0)
                     && !n.starts_with("not found")
                     && !n.starts_with("metadata unavailable")
-                    && !e.source.to_ascii_lowercase().contains("regback")
+                    && !zero_bytes_is_normal(&e.source)
             })
             .count();
         bc.add(zero, 6, 12, "zero-byte hive/boot file");
@@ -6456,6 +6466,33 @@ mod tests {
 
     fn day(d: u32, h: u32) -> String {
         format!("2026-12-{d:02}T{h:02}:00:00.000Z")
+    }
+
+    #[test]
+    fn empty_hive_logs_are_normal_but_empty_hive_is_bad() {
+        let entry = |src: &str, bytes: u64| {
+            serde_json::json!({"source": src, "bytes": bytes,
+                "modified": "2026-12-01T00:00:00Z", "copied_to": null, "note": ""})
+        };
+        // A healthy PC: several 0-byte transaction logs (seen on a real elevated run).
+        let healthy = serde_json::json!([
+            entry(r"C:\Windows\bootstat.dat", 67584),
+            entry(r"C:\Windows\System32\config\SYSTEM", 30_000_000),
+            entry(r"C:\Windows\System32\config\SECURITY.LOG1", 0),
+            entry(r"C:\Windows\System32\config\SECURITY.LOG2", 0),
+            entry(r"C:\Windows\System32\config\DRIVERS.LOG1", 0),
+        ])
+        .to_string();
+        let i = load(&[(model::BOOTSTAT_JSON, healthy)], false);
+        let r = check_bootstat(&i, &Facts::default());
+        assert_eq!(r.status, CheckStatus::Ok, "{r:?}");
+        let broken =
+            serde_json::json!([entry(r"C:\Windows\System32\config\SYSTEM", 0)]).to_string();
+        let i = load(&[(model::BOOTSTAT_JSON, broken)], false);
+        assert_eq!(
+            check_bootstat(&i, &Facts::default()).status,
+            CheckStatus::Bad
+        );
     }
 
     #[test]
