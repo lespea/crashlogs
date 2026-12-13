@@ -26,8 +26,8 @@
 //! ```text
 //! crashlogs stability test
 //! VERSION 0.1.0
-//! HOST HYDRAW
-//! ARCHIVE crashlogs-HYDRAW-20261213-153440.tar.zst      ("none" for `crashlogs stress`)
+//! HOST MYPC
+//! ARCHIVE crashlogs-MYPC-20261213-153440.tar.zst      ("none" for `crashlogs stress`)
 //! STARTED 2026-12-13T15:40:02Z
 //! PLANNED 5 min: memory 135s (31 threads, 20.1 GiB), mixed 75s (32 threads), per-core 90s (32 logical CPUs)
 //! WHEA_BEFORE 3 WHEA-Logger events in the System log
@@ -2323,14 +2323,14 @@ mod tests {
     #[test]
     fn names() {
         assert_eq!(
-            stress_file_name(Path::new(r"D:\x\crashlogs-HYDRAW-20261213-153440.tar.zst")),
-            "crashlogs-HYDRAW-20261213-153440-stress.txt"
+            stress_file_name(Path::new(r"D:\x\crashlogs-MYPC-20261213-153440.tar.zst")),
+            "crashlogs-MYPC-20261213-153440-stress.txt"
         );
         assert!(is_stress_file_name(
-            "crashlogs-HYDRAW-20261213-153440-stress.txt"
+            "crashlogs-MYPC-20261213-153440-stress.txt"
         ));
         assert!(!is_stress_file_name(
-            "crashlogs-HYDRAW-20261213-153440.tar.zst"
+            "crashlogs-MYPC-20261213-153440.tar.zst"
         ));
         assert_eq!(Inject::parse(" Core "), Some(Inject::Core));
         assert_eq!(Inject::parse("nope"), None);
