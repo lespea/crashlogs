@@ -56,7 +56,19 @@ that the tool:
 6. Write `manifest.json` (tool version, args, per-collector status/duration/files/errors, sizes,
    plus staging/archive info), seal staging, append SUMMARY.txt, summary.json, manifest.json,
    collector.log as the LAST entries, finish, rename `.partial`, delete staging and scratch, print
-   the path(s), open Explorer with the file selected, "Press Enter to close".
+   the path(s), open Explorer with the file selected.
+7. Stability test (`src/stress.rs`; live only, not with `--lite`, offline/WinRE or on battery;
+   `--stress-minutes N`, default 5, 0 = off): only after the archive is finished and synced.
+   Phases 45/25/30 %: memory (CPUs-1 threads, ~70 % of the available RAM, moving inversions /
+   random XOR / block copy), mixed (integer hash chain + FMA matrix kernel vs single-threaded
+   references), per-core (one pinned thread per logical CPU, in-cache verified math). Thermal
+   abort at 95 C (via a `Monitor`, wired to the sensors sampler). New WHEA-Logger events
+   during the test also fail it. Writes `<archive base>-stress.txt` next to the archive,
+   append-only and fsynced per write (a file without `FINISHED` = the PC crashed under load);
+   the next run's "Previous stress tests" collector archives the newest 5 into `stress/` and
+   analysis reports them (`hw.stress`, TOP SUSPECTS). `crashlogs stress [--minutes N]` runs
+   only the test. Fault injection for testing: `CRASHLOGS_STRESS_INJECT=mem|mixed|core`.
+8. "Press Enter to close".
 
 Disk safety: copies into staging have a byte budget (bytes present at once: default
 min(4 GiB, 25% of the free space on the staging volume), `--max-bytes`) and always leave
@@ -69,9 +81,10 @@ complete parts below 3.9 GiB (`<name>-part2.tar.zst`, ...; `--max-part-bytes`); 
 all parts and re-joins files that were split across them.
 
 CLI (clap): `--days N` (default 30), `--out DIR`, `--level N` (default 10), `--lite`,
-`--no-open`, `--no-pause`, `--offline <DRIVE>`, subcommand `unpack`.
+`--no-open`, `--no-pause`, `--offline <DRIVE>`, `--stress-minutes N` (default 5, 0 = off),
+subcommands `unpack` and `stress [--minutes N]`.
 Hidden (testing/tuning): `--jobs N` (4), `--max-bytes SIZE`, `--max-archive-bytes SIZE`,
-`--max-part-bytes SIZE` (sizes like `500M`, `4G`).
+`--max-part-bytes SIZE` (sizes like `500M`, `4G`), `--stress-mem-pct P` (70).
 
 ### Offline mode (Windows won't boot)
 
@@ -157,6 +170,9 @@ logs/
   Panther/*.log             setup/upgrade logs, ≤ 20 MB each
 boot/
   bcdedit_enum_all.txt, reagentc_info.txt, bootstat (file metadata only)
+stress/
+  crashlogs-*-stress.txt    earlier stability tests found in the output locations, newest 5
+  index.json                their names, newest first
 SUMMARY.txt                 human-readable findings (see Checks)
 summary.json
 manifest.json

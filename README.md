@@ -12,7 +12,16 @@ keeps crashing. It only reads from your PC: it doesn't change any settings or fi
 4. When it finishes, it prints `DONE. Please send this file:` and opens the folder with the file
    selected. The file is named like `crashlogs-<PC name>-<date>.tar.zst` and is saved next to
    `crashlogs.exe`.
-5. Send that file back (Google Drive, OneDrive, Dropbox, WeTransfer, ... it can be big).
+5. Then it runs a 5-minute **stability test** (CPU and memory). The PC may get loud and warm.
+   The evidence file is already saved, so nothing is lost if the PC crashes or freezes now: in
+   that case restart it and run `crashlogs.exe` again (that crash is useful evidence). You can
+   also close the window to skip the test. It is skipped on battery power.
+6. At the end it prints `STABILITY TEST: PASS` or `FAIL` and the files to send: the `.tar.zst`
+   file and a small `crashlogs-<PC name>-<date>-stress.txt` next to it. Send both back
+   (Google Drive, OneDrive, Dropbox, WeTransfer, ... the `.tar.zst` can be big).
+
+To repeat only the stability test later (for example after changing BIOS settings), open a
+Command Prompt in the folder and run `crashlogs.exe stress` (or `crashlogs.exe stress --minutes 15`).
 
 ## If Windows won't start (the "couldn't be repaired" screen)
 

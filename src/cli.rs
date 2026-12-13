@@ -17,7 +17,7 @@ pub struct Cli {
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=3650))]
     pub days: u32,
     /// Output directory for the .tar.zst (default: next to the exe, see PLAN.md).
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, value_name = "DIR", global = true)]
     pub out: Option<PathBuf>,
     /// zstd compression level (1-22).
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(i32).range(1..=22))]
@@ -31,8 +31,15 @@ pub struct Cli {
     #[arg(long)]
     pub no_open: bool,
     /// Don't wait for Enter at the end.
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub no_pause: bool,
+    /// Minutes of the CPU/memory stability test that runs after the archive is saved
+    /// (0 = no test). Not run with --lite, offline/WinRE or on battery.
+    #[arg(long, value_name = "N", default_value_t = 5, value_parser = clap::value_parser!(u32).range(0..=120))]
+    pub stress_minutes: u32,
+    /// (hidden) Stability test: memory to test, in percent of the available RAM.
+    #[arg(long, hide = true, global = true, value_name = "P", default_value_t = 70, value_parser = clap::value_parser!(u32).range(1..=90))]
+    pub stress_mem_pct: u32,
     /// Collect from an offline Windows on this drive (e.g. E:), as in WinRE.
     #[arg(long, value_name = "DRIVE")]
     pub offline: Option<String>,
@@ -94,6 +101,12 @@ pub enum Cmd {
         file: PathBuf,
         /// Target directory (default: next to the file, without .tar.zst).
         dir: Option<PathBuf>,
+    },
+    /// Run only the CPU/memory stability test (e.g. again after changing BIOS settings).
+    Stress {
+        /// Test length in minutes.
+        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..=120))]
+        minutes: u32,
     },
 }
 
@@ -163,6 +176,31 @@ mod tests {
         assert_eq!(parse_size("3.9G"), Ok((3.9 * (1u64 << 30) as f64) as u64));
         assert_eq!(parse_size("64KiB"), Ok(65536));
         assert!(parse_size("lots").is_err() && parse_size("0").is_err());
+    }
+
+    #[test]
+    fn stress_flags() {
+        let c = Cli::try_parse_from(["crashlogs"]).unwrap();
+        assert_eq!((c.stress_minutes, c.stress_mem_pct), (5, 70));
+        let c = Cli::try_parse_from(["crashlogs", "--stress-minutes", "0"]).unwrap();
+        assert_eq!(c.stress_minutes, 0);
+        assert!(Cli::try_parse_from(["crashlogs", "--stress-minutes", "121"]).is_err());
+        let c = Cli::try_parse_from([
+            "crashlogs",
+            "stress",
+            "--minutes",
+            "1",
+            "--stress-mem-pct",
+            "20",
+            "--no-pause",
+        ])
+        .unwrap();
+        assert_eq!(c.command, Some(Cmd::Stress { minutes: 1 }));
+        assert_eq!(c.stress_mem_pct, 20);
+        assert!(c.no_pause);
+        let c = Cli::try_parse_from(["crashlogs", "stress"]).unwrap();
+        assert_eq!(c.command, Some(Cmd::Stress { minutes: 5 }));
+        assert!(Cli::try_parse_from(["crashlogs", "stress", "--minutes", "0"]).is_err());
     }
 
     #[test]

@@ -7,6 +7,7 @@ pub mod files;
 pub mod hwinfo;
 pub mod smart;
 pub mod smbios;
+pub mod stress_prev;
 pub mod sysinfo;
 
 use crate::runner::Collector;
@@ -21,5 +22,6 @@ pub fn all() -> Vec<Box<dyn Collector>> {
     v.extend(sysinfo::collectors());
     v.extend(smbios::collectors());
     v.extend(hwinfo::collectors());
+    v.extend(stress_prev::collectors());
     v
 }
