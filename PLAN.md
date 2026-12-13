@@ -135,9 +135,19 @@ system/
                             DiskDrive, PhysicalDisk, StorageReliabilityCounter, Volume,
                             PnPEntity (problem devices), ReliabilityRecords, OperatingSystem,
                             ComputerSystem, ThermalZone (best effort)
+  sensors.csv               background sampler (main.rs, src/sensors.rs), one row every 2 s while
+                            collectors run: PDH CPU utility/performance/frequency (effective MHz),
+                            ACPI thermal zones, CallNtPowerInformation MHz, memory/commit
+  sensors_summary.json      min/max/avg of the above, implausible thermal zones marked
+  smbios_memory.json        raw SMBIOS table (GetSystemFirmwareTable 'RSMB'): BIOS, baseboard, every
+                            DIMM's rated/configured speed, voltages, part number (live + offline)
+  hwinfo_summary.json       HWiNFO CSVs the user saved (exe dir, Desktop/Downloads/Documents,
+                            HWiNFO dir): CPU/GPU temp max, Vcore/VDD/memory voltage ranges, WHEA,
+                            last row time
 registry/*.reg              CrashControl, Memory Management, GraphicsDrivers (TDR),
                             WER, Uninstall, Run keys, BIOS description
 logs/
+  hwinfo/*.csv              newest 3 HWiNFO logs within --days, last 64 MB each
   setupapi.dev.log, setupapi.app.log, CBS.log (last 50 MB), dism.log (last 20 MB)
   srt/*                     System32\LogFiles\Srt (SrtTrail.txt — Startup Repair)
   ntbtlog.txt               if boot logging was on
@@ -205,7 +215,12 @@ Each check prints `OK / WARN / BAD / UNKNOWN` plus one or two lines of evidence:
 - **Storage health:** PhysicalDisk HealthStatus/OperationalStatus, reliability counters
   (temperature, wear, read/write errors uncorrected), free space per volume.
 - **Memory config:** module count/mixing (different part numbers/speeds), ConfiguredClockSpeed
-  vs Speed ⇒ XMP/EXPO overclock hint.
+  vs Speed ⇒ XMP/EXPO overclock hint; SMBIOS adds the configured voltage (above JEDEC 1.1 V DDR5 /
+  1.2 V DDR4 ⇒ hint) and per-DIMM evidence lines, and replaces CIM offline.
+- **Sensors / HWiNFO:** hw.thermal adds the sampler's line (clock range, load, thermal zones);
+  hw.hwinfo: no log ⇒ OK with a hint, CPU ≥ 95 C ⇒ WARN, WHEA errors > 0 ⇒ BAD (also feeds the
+  hardware suspect). No kernel driver is shipped (WinRing0 is blocked by Defender; HWiNFO can't
+  be redistributed), so sensors are what Windows exposes plus the user's own HWiNFO logs.
 - **Drivers:** devices with a problem code; non-Microsoft kernel drivers sorted by date, flagging
   ones older than 5 years; Driver Verifier active.
 - **System:** OS build, uptime, last boot, BIOS version and date, pending reboot, Defender status.
@@ -225,6 +240,9 @@ src/collectors/files.rs      dumps, WER, LiveKernelReports, setupapi/CBS/dism lo
 src/collectors/sysinfo.rs    commands, CIM queries, registry exports (live + offline hives)
 src/collectors/boot.rs       Srt logs, bcdedit, reagentc, ntbtlog, Panther
 src/target.rs                Live vs Offline{root}, WinPE detection, drive scan
+src/collectors/smbios.rs     SMBIOS memory (type 0/1/2/17 parser)
+src/collectors/hwinfo.rs     HWiNFO CSV pickup + summary
+src/sensors.rs               background Sampler (PDH/powrprof loaded at run time, never needed to start)
 src/analysis.rs              checks → SUMMARY.txt / summary.json (pure functions, unit-tested)
 ```
 
