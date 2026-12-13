@@ -28,7 +28,8 @@ keeps crashing. It only reads from your PC: it doesn't change any settings or fi
 4. Type the stick's letter followed by `:\crashlogs.exe`, for example `D:\crashlogs.exe`, and
    press Enter. It finds your Windows installation by itself.
 5. When it prints `DONE`, the file is on the USB stick. Press Enter, close the window, and
-   choose **Turn off your PC**.
+   choose **Turn off your PC**. If the stick is formatted FAT32, a big archive is split into
+   several files (`...-part2.tar.zst`, `...-part3.tar.zst`, ...): send all of them.
 
 ## What it collects
 
@@ -46,10 +47,23 @@ they can contain personal data. The full dump can also be many GB. To include th
 crashlogs.exe [--days N] [--out DIR] [--deep] [--include-full-dump] [--include-security]
               [--offline E:] [--level N] [--no-open] [--no-pause]
 crashlogs.exe unpack <file.tar.zst> [dir]
+hidden: --jobs N (collectors at once, 4), --max-bytes SIZE (staging budget),
+        --max-archive-bytes SIZE (8G), --max-part-bytes SIZE (3.9G on FAT32)
 ```
 
-`--deep` adds `chkdsk /scan`, `powercfg /energy` and `/sleepstudy` (slower). `unpack` extracts
-an archive without needing a separate zstd tool.
+`--deep` adds a read-only disk check (`fsutil dirty query`, `fsutil repair state`, plain
+`chkdsk` with no switches), msinfo32, `powercfg /energy` and `/sleepstudy`, and offline the DISM
+package list (slower). `--level` is the zstd level (default 10). `unpack` extracts an archive
+without needing a separate zstd tool; given any part of a split archive it extracts all parts
+and re-joins files split across them.
+
+The archive is written while the tool collects: each collector's files are compressed as soon
+as it finishes and removed from the temporary folder, so little disk space is used at once.
+`SUMMARY.txt`, `summary.json`, `manifest.json` and `collector.log` are the last entries. Copies
+stop before the temporary folder would use more than min(4 GiB, 25% of the free space), and
+always leave at least 1 GiB (or 5% of the drive) free; skipped files are listed in the manifest.
+If writing the archive fails (e.g. disk full), a small `...-minimal.tar.zst` with the summary
+and logs is written instead.
 
 ## Building
 

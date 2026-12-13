@@ -1,42 +1,45 @@
 //! crashlogs.exe: CLI, banner, orchestration, final prompt. See PLAN.md "Behaviour".
+//!
+//! Flow: detect target → output dir → staging (+ sibling scratch) → start the archive
+//! writer thread → run collectors (each finished collector's files are streamed into the
+//! archive and deleted from staging, analysis inputs excepted) → analysis → cancel, grace
+//! period, timed-out collectors' files → sweep leftovers → manifest.json → seal staging →
+//! SUMMARY.txt, summary.json, manifest.json, collector.log as the last entries → rename.
 
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
 use jiff::{Timestamp, ZonedDateTime};
 
+use crashlogs::archive::{self, ArchiveWriter, Batch, BatchFile, WriterOptions};
 use crashlogs::cli::{Cli, Cmd};
-use crashlogs::ctx::{self, Ctx, Flags, Settings, Since};
+use crashlogs::ctx::{self, Ctx, Flags, Settings, Since, human_bytes};
 use crashlogs::model::{
-    self, CollectorEntry, MANIFEST_JSON, Manifest, Options, SUMMARY_TXT, Status, Totals,
+    self, ArchiveMeta, CollectorEntry, FINAL_ENTRIES, MANIFEST_JSON, Manifest, ManifestFile,
+    Options, RunInfo, SUMMARY_JSON, SUMMARY_TXT, StagingInfo, Status, Totals,
 };
 use crashlogs::runner::{self, CollectorReport};
-use crashlogs::target::{self, Detection};
-use crashlogs::{analysis, archive, collectors};
+use crashlogs::target::{self, Detection, StagingCandidate};
+use crashlogs::{analysis, collectors};
 use crashlogs::{errln, outln};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const ANALYSIS_BUDGET: Duration = Duration::from_secs(180);
+/// How long timed-out collectors get to return after `cancel()` before their files are
+/// archived as they are.
+const DETACH_GRACE: Duration = Duration::from_secs(5);
 
 fn main() -> ExitCode {
     runner::install_panic_hook();
     target::suppress_error_dialogs();
     let cli = Cli::parse();
     if let Some(Cmd::Unpack { file, dir }) = &cli.command {
-        return match archive::unpack(file, dir.as_deref()) {
-            Ok(d) => {
-                outln!("Extracted to {}", d.display());
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                errln!("unpack failed: {e:#}");
-                ExitCode::FAILURE
-            }
-        };
+        return unpack(file, dir.as_deref());
     }
 
     let (code, det) = collect(&cli);
@@ -53,6 +56,58 @@ fn main() -> ExitCode {
     code
 }
 
+fn unpack(file: &Path, dir: Option<&Path>) -> ExitCode {
+    match archive::unpack_report(file, dir) {
+        Ok(r) => {
+            if r.parts.len() > 1 {
+                outln!("Archive has {} parts:", r.parts.len());
+                for p in &r.parts {
+                    outln!("  {}", p.display());
+                }
+            }
+            for (p, why) in &r.skipped {
+                outln!("skipped {p}: {why}");
+            }
+            for j in &r.joined {
+                outln!("joined split pieces into {j}");
+            }
+            for e in &r.errors {
+                errln!("ERROR: {e}");
+            }
+            outln!("Extracted {} files to {}", r.files, r.dir.display());
+            if r.errors.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(e) => {
+            errln!("unpack failed: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Removes the scratch dir on every exit path (retrying briefly: a detached collector may
+/// still hold a file in it for a moment).
+struct ScratchGuard(Ctx);
+
+impl Drop for ScratchGuard {
+    fn drop(&mut self) {
+        for _ in 0..3 {
+            self.0.remove_scratch();
+            if !self.0.scratch_root().exists() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(700));
+        }
+        outln!(
+            "note: could not delete the scratch dir {}",
+            self.0.scratch_root().display()
+        );
+    }
+}
+
 /// The whole collection run. Returns the exit code and the detection (for the final prompt).
 fn collect(cli: &Cli) -> (ExitCode, Option<Detection>) {
     let t0 = Instant::now();
@@ -64,9 +119,8 @@ fn collect(cli: &Cli) -> (ExitCode, Option<Detection>) {
     banner(&det, elevated, cli.days);
 
     if elevated {
-        for p in ["SeBackupPrivilege", "SeRestorePrivilege"] {
-            let _ = ctx::enable_privilege(p);
-        }
+        // Backup only (read anything). SeRestorePrivilege (write anything) is not needed.
+        let _ = ctx::enable_privilege("SeBackupPrivilege");
     }
 
     let out = match target::choose_output_dir(cli.out.as_deref(), &det) {
@@ -80,15 +134,17 @@ fn collect(cli: &Cli) -> (ExitCode, Option<Detection>) {
         outln!("WARNING: {w}");
     }
     outln!(" Output:  {}  ({})", out.dir.display(), out.reason);
-    outln!();
 
-    let staging = match create_staging(&det, &out.dir, &stamp) {
+    let (staging, staging_cand) = match create_staging(&det, &out.dir, &stamp) {
         Ok(s) => s,
         Err(e) => {
             errln!("ERROR: cannot create a staging directory: {e:#}");
             return (ExitCode::FAILURE, Some(det));
         }
     };
+    if let Some(w) = &staging_cand.warning {
+        outln!("\n !!! WARNING: {w}\n");
+    }
 
     let hostname = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into());
     let flags = Flags {
@@ -115,6 +171,16 @@ fn collect(cli: &Cli) -> (ExitCode, Option<Detection>) {
             return (ExitCode::FAILURE, Some(det));
         }
     };
+    let _scratch = ScratchGuard(ctx.clone());
+    if let Some(b) = cli.max_bytes {
+        ctx.set_staging_budget(b);
+    }
+    outln!(
+        " Staging: {}  (budget {}, keeps {} free)",
+        staging.display(),
+        human_bytes(ctx.staging_budget()),
+        human_bytes(ctx.free_reserve())
+    );
     ctx.log(format!(
         "crashlogs {VERSION}, args {:?}",
         std::env::args().collect::<Vec<_>>()
@@ -124,14 +190,81 @@ fn collect(cli: &Cli) -> (ExitCode, Option<Detection>) {
         ctx.log(format!("detection error: {e}"));
     }
     ctx.log(format!(
-        "elevated {elevated}, output {} ({}), staging {}",
+        "elevated {elevated}, output {} ({}), staging {} ({}), budget {} bytes, reserve {} bytes",
         out.dir.display(),
         out.reason,
-        staging.display()
+        staging.display(),
+        staging_cand.reason,
+        ctx.staging_budget(),
+        ctx.free_reserve()
     ));
+    if let Some(w) = &staging_cand.warning {
+        ctx.log(format!("WARNING: {w}"));
+    }
 
-    // Collect.
-    let mut entries = runner::run_all(&ctx, collectors::all());
+    // Archive writer (streams while collectors run).
+    let host_part = match &det.target {
+        target::Target::Live => hostname.clone(),
+        target::Target::Offline { .. } => format!(
+            "offline-{}",
+            det.target
+                .drive_letter()
+                .map(String::from)
+                .unwrap_or_else(|| "dir".into())
+        ),
+    };
+    let file_name = archive::archive_file_name(&host_part, &stamp);
+    let output_fs = target::volume_fs_name(&out.dir);
+    let max_part = cli.max_part_bytes.or_else(|| {
+        output_fs
+            .as_deref()
+            .and_then(target::max_part_bytes_for_fs)
+    });
+    let opts = WriterOptions {
+        level: cli.level,
+        workers: archive::default_workers(),
+        max_part_bytes: max_part,
+        max_total_bytes: cli
+            .max_archive_bytes
+            .unwrap_or(archive::DEFAULT_MAX_ARCHIVE_BYTES),
+    };
+    if let Some(m) = max_part {
+        outln!(
+            " Archive: split into parts of at most {} ({} output volume)",
+            human_bytes(m),
+            output_fs.as_deref().unwrap_or("?")
+        );
+    }
+    outln!();
+    ctx.log(format!(
+        "archive: zstd level {}, {} workers, output fs {:?}, max part {:?}, max total {}",
+        opts.level, opts.workers, output_fs, opts.max_part_bytes, opts.max_total_bytes
+    ));
+    let mut dest = out.dir.join(&file_name);
+    let mut writer = match spawn_writer(&ctx, &dest, &opts) {
+        Ok(w) => Some(w),
+        Err(e) => {
+            outln!("WARNING: cannot start the archive yet ({e:#}); will retry at the end");
+            ctx.log(format!("archive writer: {e:#}"));
+            None
+        }
+    };
+
+    // Collect, streaming each finished collector into the archive.
+    let mut held: Vec<Batch> = Vec::new();
+    let mut on_done = |e: &CollectorEntry, complete: bool| {
+        let batch = batch_for(e, complete);
+        match &writer {
+            Some(w) => w.send(batch),
+            None => held.push(batch),
+        }
+    };
+    let (mut entries, detached) = runner::run_streaming(
+        &ctx,
+        collectors::all(),
+        cli.jobs as usize,
+        &mut on_done,
+    );
     runner::fill_files(&ctx, &mut entries);
 
     let mut manifest = Manifest {
@@ -158,7 +291,7 @@ fn collect(cli: &Cli) -> (ExitCode, Option<Detection>) {
         totals: Totals::default(),
     };
 
-    // Analyse.
+    // Analyse (its inputs are still in staging).
     let snapshot = manifest.clone();
     let analysis_entry = runner::run_isolated(&ctx, "analysis", ANALYSIS_BUDGET, move |c| {
         analysis::run(c, &snapshot).map(|_| CollectorReport::default())
@@ -168,35 +301,137 @@ fn collect(cli: &Cli) -> (ExitCode, Option<Detection>) {
     }
     manifest.analysis = Some(analysis_entry);
 
-    // Stop background work, then write the manifest.
+    // Stop background work; archive what the timed-out collectors left.
     ctx.cancel();
+    if !detached.pending().is_empty() {
+        outln!(
+            "Waiting up to {}s for: {}",
+            DETACH_GRACE.as_secs(),
+            detached.pending().join(", ")
+        );
+    }
+    detached.settle(&ctx, DETACH_GRACE, &mut manifest.collectors, &mut on_done);
+
+    if writer.is_none() {
+        // The output was not writable at the start: try again, then the other locations.
+        let mut dirs = vec![out.dir.clone()];
+        dirs.extend(target::output_candidates(&det).into_iter().map(|(d, _)| d));
+        for d in dirs {
+            if !target::probe_writable(&d) {
+                continue;
+            }
+            let cand = d.join(&file_name);
+            if let Ok(w) = spawn_writer(&ctx, &cand, &opts) {
+                dest = cand;
+                for b in held.drain(..) {
+                    w.send(b);
+                }
+                writer = Some(w);
+                break;
+            }
+        }
+    }
+    let Some(writer) = writer else {
+        errln!("\nERROR: no writable location for the archive.");
+        errln!("The collected files were kept in:\n  {}", staging.display());
+        return (ExitCode::FAILURE, Some(det));
+    };
+
+    // Leftovers nobody claimed, then everything the manifest needs to know.
+    outln!("\nFinishing the archive (zstd level {})...", cli.level);
+    writer.sweep(&FINAL_ENTRIES);
+    let st = writer.sync();
+    for (rel, note) in st.notes.iter().chain(st.skipped.iter()) {
+        ctx.note_file(rel, note.clone());
+    }
     runner::fill_files(&ctx, &mut manifest.collectors);
-    let (files, bytes) = staging_totals(&staging);
+    if let Some(a) = &mut manifest.analysis {
+        a.files = ctx.files_of("analysis");
+    }
+    let attributed: std::collections::HashSet<&str> = manifest
+        .collectors
+        .iter()
+        .chain(manifest.analysis.iter())
+        .flat_map(|c| c.files.iter().map(|f| f.path.as_str()))
+        .collect();
+    let unattributed: Vec<String> = st
+        .swept
+        .iter()
+        .filter(|r| !attributed.contains(r.as_str()))
+        .cloned()
+        .collect();
+    let (mut files, mut bytes) = (st.files, st.input_bytes);
+    for f in [SUMMARY_TXT, SUMMARY_JSON] {
+        if let Ok(m) = fs::metadata(staging.join(f)) {
+            files += 1;
+            bytes += m.len();
+        }
+    }
     manifest.totals = Totals { files, bytes };
+    let run_info = RunInfo {
+        staging: StagingInfo {
+            dir: staging.display().to_string(),
+            reason: staging_cand.reason.clone(),
+            warning: staging_cand.warning.clone(),
+            budget_bytes: ctx.staging_budget(),
+            reserve_bytes: ctx.free_reserve(),
+            peak_bytes: ctx.staged_bytes().1,
+        },
+        archive: ArchiveMeta {
+            level: cli.level,
+            max_part_bytes: opts.max_part_bytes,
+            max_total_bytes: opts.max_total_bytes,
+            output_fs: output_fs.clone(),
+            parts: st
+                .parts
+                .iter()
+                .map(|p| {
+                    p.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                })
+                .collect(),
+            order: "each collector's files when it finished, then timed-out collectors' files, \
+                    then unattributed leftovers, then SUMMARY.txt, summary.json, manifest.json, \
+                    collector.log"
+                .into(),
+            skipped: st.skipped.clone(),
+        },
+        jobs: cli.jobs,
+        unattributed_files: unattributed,
+    };
     manifest.finished = Timestamp::now().to_string();
     manifest.duration_ms = t0.elapsed().as_millis() as u64;
-    if let Err(e) = ctx.write_json(MANIFEST_JSON, &manifest) {
+    if let Err(e) = ctx.write_json(
+        MANIFEST_JSON,
+        &ManifestFile {
+            manifest: &manifest,
+            run: &run_info,
+        },
+    ) {
         errln!("WARNING: could not write manifest.json: {e:#}");
     }
-    ctx.log("archiving");
+    ctx.seal_all();
+    ctx.log(format!(
+        "archiving the final files; {} files ({}) archived so far, staging peak {}",
+        st.files,
+        human_bytes(st.input_bytes),
+        human_bytes(ctx.staged_bytes().1)
+    ));
     ctx.close_log();
+    writer.send(Batch {
+        label: "final".into(),
+        files: FINAL_ENTRIES
+            .iter()
+            .map(|f| BatchFile {
+                rel: f.to_string(),
+                delete: false,
+            })
+            .collect(),
+        ignore_cap: true,
+    });
 
-    // Archive.
-    let host_part = match &det.target {
-        target::Target::Live => hostname,
-        target::Target::Offline { .. } => {
-            format!(
-                "offline-{}",
-                det.target
-                    .drive_letter()
-                    .map(String::from)
-                    .unwrap_or_else(|| "dir".into())
-            )
-        }
-    };
-    let dest = out.dir.join(archive::archive_file_name(&host_part, &stamp));
-    outln!("\nCompressing (zstd level {})...", cli.level);
-    match archive::create(&staging, &dest, cli.level) {
+    match writer.finish() {
         Ok(info) => {
             if let Err(e) = fs::remove_dir_all(&staging) {
                 outln!(
@@ -205,20 +440,102 @@ fn collect(cli: &Cli) -> (ExitCode, Option<Detection>) {
                 );
             }
             for (f, e) in &info.skipped {
-                outln!("note: not archived: {f}: {e}");
+                outln!("note: {f}: {e}");
             }
-            final_message(&info.path, info.bytes, t0.elapsed());
+            for (f, n) in &info.notes {
+                outln!("note: {f}: {n}");
+            }
+            final_message(&info.parts, info.bytes, t0.elapsed(), None);
             if !cli.no_open && !det.target.is_offline() && !det.winpe {
                 open_explorer(&info.path);
             }
             (ExitCode::SUCCESS, Some(det))
         }
-        Err(e) => {
-            errln!("\nERROR: creating the archive failed: {e:#}");
-            errln!("The collected files were kept in:\n  {}", staging.display());
+        Err(fail) => {
+            errln!("\nERROR: writing the archive failed: {}", fail.error);
+            for p in &fail.status.parts {
+                if p.is_file() {
+                    errln!("(complete earlier part kept: {})", p.display());
+                }
+            }
+            match write_minimal(&staging, &dest, &det, cli.level) {
+                Some(info) => {
+                    final_message(
+                        std::slice::from_ref(&info.path),
+                        info.bytes,
+                        t0.elapsed(),
+                        Some("Only a small fallback archive could be written (summary, manifest, logs)."),
+                    );
+                }
+                None => errln!("The fallback archive could not be written either."),
+            }
+            errln!(
+                "The collected files that were not archived yet are kept in:\n  {}",
+                staging.display()
+            );
             (ExitCode::FAILURE, Some(det))
         }
     }
+}
+
+fn spawn_writer(ctx: &Ctx, dest: &Path, opts: &WriterOptions) -> anyhow::Result<ArchiveWriter> {
+    let rctx = ctx.clone();
+    ArchiveWriter::spawn(
+        &ctx.staging,
+        dest,
+        opts.clone(),
+        Some(Box::new(move |rel: &str| rctx.staging_removed(rel))),
+    )
+}
+
+/// The batch for one collector: its files, deleted after archiving when the collector
+/// completed, except analysis inputs (kept until the end) and the final entries.
+fn batch_for(e: &CollectorEntry, complete: bool) -> Batch {
+    Batch {
+        label: e.name.clone(),
+        files: e
+            .files
+            .iter()
+            .filter(|f| !FINAL_ENTRIES.contains(&f.path.as_str()))
+            .map(|f| BatchFile {
+                rel: f.path.clone(),
+                delete: complete && !model::is_analysis_input(&f.path),
+            })
+            .collect(),
+        ignore_cap: false,
+    }
+}
+
+/// `<name>-minimal.tar.zst` next to the failed archive, else in the next writable output
+/// location.
+fn write_minimal(
+    staging: &Path,
+    dest: &Path,
+    det: &Detection,
+    level: i32,
+) -> Option<archive::ArchiveInfo> {
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stem = name.strip_suffix(".tar.zst").unwrap_or(&name).to_string();
+    let min_name = format!("{stem}-minimal.tar.zst");
+    let mut dirs: Vec<PathBuf> = dest.parent().map(Path::to_path_buf).into_iter().collect();
+    for (d, _) in target::output_candidates(det) {
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    for d in dirs {
+        if !target::probe_writable(&d) {
+            continue;
+        }
+        match archive::create_minimal(staging, &d.join(&min_name), level) {
+            Ok(info) => return Some(info),
+            Err(e) => errln!("fallback archive in {} failed: {e:#}", d.display()),
+        }
+    }
+    None
 }
 
 fn banner(det: &Detection, elevated: bool, days: u32) {
@@ -253,48 +570,43 @@ fn banner(det: &Detection, elevated: bool, days: u32) {
     outln!(" Window:  last {days} days");
 }
 
-/// Staging dir: `%TEMP%\crashlogs-<ts>` live. Offline/WinPE it goes next to the output
-/// instead, because WinPE's %TEMP% is a small RAM disk.
-fn create_staging(det: &Detection, out_dir: &Path, stamp: &str) -> anyhow::Result<PathBuf> {
-    let bases: Vec<(PathBuf, String)> = if det.target.is_offline() || det.winpe {
-        vec![(out_dir.to_path_buf(), format!("crashlogs-{stamp}.staging"))]
-    } else {
-        vec![
-            (std::env::temp_dir(), format!("crashlogs-{stamp}")),
-            (out_dir.to_path_buf(), format!("crashlogs-{stamp}.staging")),
-        ]
-    };
+/// Create the staging dir at the first workable location of
+/// [`target::staging_candidates`] (live: `%TEMP%\crashlogs-<ts>`; offline/WinPE: next to
+/// the output, never on the offline target unless nothing else is writable).
+fn create_staging(
+    det: &Detection,
+    out_dir: &Path,
+    stamp: &str,
+) -> anyhow::Result<(PathBuf, StagingCandidate)> {
     let mut last_err = None;
-    for (base, name) in bases {
+    for cand in target::staging_candidates(det, out_dir) {
+        let name = if cand.dot_staging {
+            format!("crashlogs-{stamp}.staging")
+        } else {
+            format!("crashlogs-{stamp}")
+        };
         for n in 0..100 {
             let dir = if n == 0 {
-                base.join(&name)
+                cand.base.join(&name)
             } else {
-                base.join(format!("{name}-{n}"))
+                cand.base.join(format!("{name}-{n}"))
             };
-            match fs::create_dir(&dir) {
-                Ok(()) => return Ok(dir),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => {
+            let d = dir.clone();
+            match target::with_timeout(target::PROBE_TIMEOUT, move || fs::create_dir(&d)) {
+                Some(Ok(())) => return Ok((dir, cand)),
+                Some(Err(e)) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Some(Err(e)) => {
                     last_err = Some(anyhow::anyhow!("{}: {e}", dir.display()));
+                    break;
+                }
+                None => {
+                    last_err = Some(anyhow::anyhow!("{}: timed out", dir.display()));
                     break;
                 }
             }
         }
     }
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no free staging directory name")))
-}
-
-fn staging_totals(staging: &Path) -> (u64, u64) {
-    let mut files = 0;
-    let mut bytes = 0;
-    for e in walkdir::WalkDir::new(staging).into_iter().flatten() {
-        if e.file_type().is_file() {
-            files += 1;
-            bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
-        }
-    }
-    (files, bytes)
 }
 
 /// Used only if analysis did not produce SUMMARY.txt (failed, panicked or timed out).
@@ -338,12 +650,22 @@ fn write_fallback_summary(ctx: &Ctx, manifest: &Manifest, analysis: &CollectorEn
     }
 }
 
-fn final_message(path: &Path, bytes: u64, elapsed: Duration) {
+fn final_message(parts: &[PathBuf], bytes: u64, elapsed: Duration, warning: Option<&str>) {
     let line = "#".repeat(72);
     outln!("\n{line}\n#");
-    outln!("#   DONE. Please send this file:");
+    if parts.len() > 1 {
+        outln!("#   DONE. Please send ALL {} of these files:", parts.len());
+        outln!("#   (the archive was split into parts because the drive can't hold big files)");
+    } else {
+        outln!("#   DONE. Please send this file:");
+    }
+    if let Some(w) = warning {
+        outln!("#   {w}");
+    }
     outln!("#");
-    outln!("#   {}", path.display());
+    for p in parts {
+        outln!("#   {}", p.display());
+    }
     outln!("#");
     outln!(
         "#   ({:.1} MB, took {:.0}s)",

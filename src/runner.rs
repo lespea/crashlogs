@@ -1,12 +1,15 @@
-//! Collector trait and the runner: slow collectors run in parallel threads, fast ones one
-//! after another on a worker thread; each is isolated with `catch_unwind` and has a time
-//! budget. A thread cannot be killed, so a collector that overruns its budget is reported as
-//! `timeout` and left running in the background (its subprocesses die once `Ctx::cancel` is
-//! called before archiving).
+//! Collector trait and the runner: ONE queue ordered longest-[`Collector::expected`]-first,
+//! at most `jobs` collectors running at once (default [`DEFAULT_JOBS`], `--jobs`), each on its
+//! own thread, isolated with `catch_unwind`, with a time budget. A thread cannot be killed,
+//! so a collector that overruns its budget is reported as `timeout`, left running in the
+//! background and no longer counted against `jobs` (its subprocesses die once `Ctx::cancel`
+//! is called).
 //!
 //! Files per collector: every staging path handed out by `Ctx::path`/`Ctx::dir` of the
-//! collector's scoped `Ctx` (scope = collector name) is attributed to it; `fill_files`
-//! resolves those into the manifest's `files` lists.
+//! collector's scoped `Ctx` (scope = collector name) is attributed to it. When a collector
+//! finishes (ok/warn/fail) the runner hands its files off (`Ctx::hand_off`: the scope is
+//! sealed) and calls `on_done(entry, true)`; main streams them into the archive. Timed-out
+//! collectors are handled by [`Detached::settle`] at the end.
 
 use std::any::Any;
 use std::cell::RefCell;
@@ -65,14 +68,31 @@ pub trait Collector: Send + Sync {
     fn applies(&self, _ctx: &Ctx) -> Applicability {
         Applicability::Yes
     }
-    /// Wall-clock budget, after which the runner stops waiting.
+    /// Wall-clock budget, counted from the collector's own start, after which the runner
+    /// stops waiting.
     fn budget(&self) -> Duration;
-    /// Slow collectors start immediately in their own thread, in parallel with everything.
+    /// Hint only: used by the default [`Collector::expected`] (slow ⇒ budget/4, else 1 s).
     fn slow(&self) -> bool {
         false
     }
+    /// Typical run time on a normal PC. The runner starts collectors longest-expected-first
+    /// so the long ones overlap with everything else.
+    fn expected(&self) -> Duration {
+        if self.slow() {
+            self.budget() / 4
+        } else {
+            Duration::from_secs(1)
+        }
+    }
     fn run(&self, ctx: &Ctx) -> anyhow::Result<CollectorReport>;
 }
+
+/// Default for `--jobs`: collectors running at once.
+pub const DEFAULT_JOBS: usize = 4;
+
+/// Called when a collector's files were handed off: `(entry, complete)`. `complete` is false
+/// for collectors still running when the run ended (files possibly incomplete).
+pub type OnDone<'a> = &'a mut dyn FnMut(&CollectorEntry, bool);
 
 thread_local! {
     static LAST_PANIC: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -80,7 +100,7 @@ thread_local! {
 
 /// Thread name prefix for collector threads; their panics are reported via the manifest
 /// instead of stderr.
-const THREAD_PREFIX: &str = "collector:";
+pub const THREAD_PREFIX: &str = "collector:";
 
 /// Remember panic messages (with location) for the runner; print panics of other threads.
 pub fn install_panic_hook() {
@@ -111,6 +131,8 @@ type Outcome = Result<anyhow::Result<CollectorReport>, String>;
 
 /// Run `f` with a panic guard; `Err(msg)` on panic.
 fn guarded<F: FnOnce() -> anyhow::Result<CollectorReport>>(f: F) -> Outcome {
+    // A panic caught elsewhere on this thread may have left a stale message.
+    let _ = LAST_PANIC.try_with(|p| p.borrow_mut().take());
     panic::catch_unwind(AssertUnwindSafe(f)).map_err(|p| panic_message(p.as_ref()))
 }
 
@@ -178,23 +200,121 @@ fn finish(ctx: &Ctx, name: &str, outcome: Outcome, dur: Duration) -> CollectorEn
     e
 }
 
-/// Run all collectors; returns one entry per collector in input order (files not yet filled:
-/// call [`fill_files`]).
+/// Run all collectors with the default [`DEFAULT_JOBS`] and no streaming; returns one entry
+/// per collector in input order. Files are filled for finished collectors; call
+/// [`fill_files`] to refresh (e.g. for timed-out ones).
 pub fn run_all(ctx: &Ctx, collectors: Vec<Box<dyn Collector>>) -> Vec<CollectorEntry> {
+    run_streaming(ctx, collectors, DEFAULT_JOBS, &mut |_, _| {}).0
+}
+
+/// Message from a collector thread: (index, outcome, run time).
+type Msg = (usize, Outcome, Duration);
+
+/// Collectors that timed out and may still be running; see [`Detached::settle`].
+pub struct Detached {
+    rx: mpsc::Receiver<Msg>,
+    /// index → (name, start)
+    pending: HashMap<usize, (&'static str, Instant)>,
+}
+
+impl Detached {
+    /// Names of the collectors still unaccounted for.
+    pub fn pending(&self) -> Vec<&'static str> {
+        let mut v: Vec<_> = self.pending.values().map(|p| p.0).collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// Call after `ctx.cancel()`: waits up to `grace` for timed-out collectors to return,
+    /// then hands off every timed-out collector's files: `on_done(entry, true)` for those
+    /// that returned within the grace period, `on_done(entry, false)` (files noted "possibly
+    /// incomplete") for those still running. Their scopes are sealed, so a thread that keeps
+    /// running can no longer create staging files. `entries` is the result of
+    /// [`run_streaming`] (indices must match).
+    pub fn settle(
+        mut self,
+        ctx: &Ctx,
+        grace: Duration,
+        entries: &mut [CollectorEntry],
+        on_done: OnDone<'_>,
+    ) {
+        let end = Instant::now() + grace;
+        while !self.pending.is_empty() {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match self.rx.recv_timeout(left) {
+                Ok((i, _outcome, dur)) => {
+                    if let Some((name, _)) = self.pending.remove(&i)
+                        && let Some(e) = entries.get_mut(i)
+                    {
+                        late_finish(ctx, name, e, dur);
+                        e.files = ctx.hand_off(name);
+                        on_done(e, true);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let mut rest: Vec<_> = self.pending.drain().collect();
+        rest.sort_by_key(|(i, _)| *i);
+        for (i, (name, started)) in rest {
+            let Some(e) = entries.get_mut(i) else { continue };
+            let msg = format!(
+                "still running after {:.0}s when the run ended; its files were archived as they were (possibly incomplete)",
+                started.elapsed().as_secs_f64()
+            );
+            ctx.log(format!("{name}: {msg}"));
+            e.warnings.push(msg);
+            ctx.seal_scope(name);
+            for f in ctx.files_of(name) {
+                ctx.note_file(&f.path, "possibly incomplete: collector timed out");
+            }
+            e.files = ctx.hand_off(name);
+            on_done(e, false);
+        }
+    }
+}
+
+/// A timed-out collector returned after all: keep status `timeout`, add a note.
+fn late_finish(ctx: &Ctx, name: &str, e: &mut CollectorEntry, dur: Duration) {
+    let msg = format!(
+        "finished after its budget, in {:.1}s; its files are complete",
+        dur.as_secs_f64()
+    );
+    ctx.log(format!("{name}: {msg}"));
+    e.notes.push(msg);
+}
+
+/// Run collectors from one queue, longest [`Collector::expected`] first, at most `jobs` at
+/// once. When one finishes (ok/warn/fail, or later after a timeout) its files are handed off
+/// (`Ctx::hand_off`, which seals its scope) and `on_done(entry, true)` is called on this
+/// thread. Returns one entry per collector in input order, plus the collectors still
+/// running after their timeout.
+pub fn run_streaming(
+    ctx: &Ctx,
+    collectors: Vec<Box<dyn Collector>>,
+    jobs: usize,
+    on_done: OnDone<'_>,
+) -> (Vec<CollectorEntry>, Detached) {
+    let jobs = jobs.max(1);
     let collectors: Vec<Arc<dyn Collector>> = collectors.into_iter().map(Arc::from).collect();
     let mut results: Vec<Option<CollectorEntry>> = vec![None; collectors.len()];
-    let (tx, rx) = mpsc::channel::<(usize, Outcome, Duration)>();
+    let (tx, rx) = mpsc::channel::<Msg>();
 
-    let mut slow = Vec::new();
-    let mut fast = VecDeque::new();
+    let mut queue: Vec<(usize, Duration)> = Vec::new();
     for (i, c) in collectors.iter().enumerate() {
         let name = c.name();
         match guarded(|| match c.applies(&ctx.scoped(name)) {
             Applicability::Yes => Ok(CollectorReport::default()),
             Applicability::Skip(r) => Err(anyhow::anyhow!(r)),
         }) {
-            Ok(Ok(_)) if c.slow() => slow.push(i),
-            Ok(Ok(_)) => fast.push_back(i),
+            Ok(Ok(_)) => {
+                let expected = panic::catch_unwind(AssertUnwindSafe(|| c.expected()))
+                    .unwrap_or(Duration::from_secs(1));
+                queue.push((i, expected));
+            }
             Ok(Err(reason)) => {
                 outln!("[skip] {name}: {reason}");
                 ctx.log(format!("{name}: skipped: {reason}"));
@@ -210,8 +330,21 @@ pub fn run_all(ctx: &Ctx, collectors: Vec<Box<dyn Collector>>) -> Vec<CollectorE
             }
         }
     }
+    // Longest first; stable, so equal estimates keep registration order.
+    queue.sort_by_key(|&(_, exp)| std::cmp::Reverse(exp));
+    let mut queue: VecDeque<usize> = queue.into_iter().map(|(i, _)| i).collect();
+    ctx.log(format!(
+        "runner: {} collectors queued, at most {jobs} at once, order: {}",
+        queue.len(),
+        queue
+            .iter()
+            .map(|&i| collectors[i].name())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
 
     let mut running: HashMap<usize, Job> = HashMap::new();
+    let mut timed_out: HashMap<usize, (&'static str, Instant)> = HashMap::new();
     let start =
         |i: usize, running: &mut HashMap<usize, Job>, results: &mut Vec<Option<CollectorEntry>>| {
             let c = Arc::clone(&collectors[i]);
@@ -248,17 +381,14 @@ pub fn run_all(ctx: &Ctx, collectors: Vec<Box<dyn Collector>>) -> Vec<CollectorE
             }
         };
 
-    for &i in &slow {
-        start(i, &mut running, &mut results);
-    }
-    let mut current_fast: Option<usize> = None;
     loop {
-        // Keep exactly one fast collector running at a time.
-        while current_fast.is_none() {
-            let Some(i) = fast.pop_front() else { break };
+        while running.len() < jobs {
+            let Some(i) = queue.pop_front() else { break };
             start(i, &mut running, &mut results);
-            if running.contains_key(&i) {
-                current_fast = Some(i);
+            if let Some(e) = &mut results[i] {
+                // Could not start: nothing to hand off but the (empty) file list.
+                e.files = ctx.hand_off(&e.name);
+                on_done(e, true);
             }
         }
         if running.is_empty() {
@@ -273,10 +403,16 @@ pub fn run_all(ctx: &Ctx, collectors: Vec<Box<dyn Collector>>) -> Vec<CollectorE
         match rx.recv_timeout(wait) {
             Ok((i, outcome, dur)) => {
                 if let Some(job) = running.remove(&i) {
-                    results[i] = Some(finish(ctx, job.name, outcome, dur));
-                    if current_fast == Some(i) {
-                        current_fast = None;
-                    }
+                    let mut e = finish(ctx, job.name, outcome, dur);
+                    e.files = ctx.hand_off(job.name);
+                    on_done(&e, true);
+                    results[i] = Some(e);
+                } else if let Some((name, _)) = timed_out.remove(&i)
+                    && let Some(e) = &mut results[i]
+                {
+                    late_finish(ctx, name, e, dur);
+                    e.files = ctx.hand_off(name);
+                    on_done(e, true);
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
@@ -300,17 +436,16 @@ pub fn run_all(ctx: &Ctx, collectors: Vec<Box<dyn Collector>>) -> Vec<CollectorE
                             job.started.elapsed(),
                             Some(msg),
                         ));
-                        if current_fast == Some(i) {
-                            current_fast = None;
-                        }
+                        timed_out.insert(i, (job.name, job.started));
                     }
                 }
             }
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
+    drop(tx);
 
-    results
+    let entries = results
         .into_iter()
         .zip(&collectors)
         .map(|(r, c)| {
@@ -323,7 +458,14 @@ pub fn run_all(ctx: &Ctx, collectors: Vec<Box<dyn Collector>>) -> Vec<CollectorE
                 )
             })
         })
-        .collect()
+        .collect();
+    (
+        entries,
+        Detached {
+            rx,
+            pending: timed_out,
+        },
+    )
 }
 
 /// Run one closure (the analysis step) isolated like a collector, under scope `name`.
@@ -488,6 +630,264 @@ mod tests {
         assert_eq!(e[0].files.len(), 1);
         assert_eq!(e[0].files[0].path, "out/ok.txt");
         assert_eq!(e[6].files.len(), 1);
+        // A finished collector's scope is sealed.
+        assert!(ctx.scoped("ok").path("out/again.txt").is_err());
         let _ = std::fs::remove_dir_all(&ctx.staging);
+    }
+
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Track {
+        started: Mutex<Vec<&'static str>>,
+        now: AtomicUsize,
+        max: AtomicUsize,
+    }
+
+    /// Records start order and concurrency; sleeps `sleep_ms`.
+    struct Q {
+        name: &'static str,
+        expected_ms: u64,
+        sleep_ms: u64,
+        track: Arc<Track>,
+    }
+
+    impl Collector for Q {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn budget(&self) -> Duration {
+            Duration::from_secs(30)
+        }
+        fn expected(&self) -> Duration {
+            Duration::from_millis(self.expected_ms)
+        }
+        fn run(&self, _ctx: &Ctx) -> anyhow::Result<CollectorReport> {
+            self.track.started.lock().unwrap().push(self.name);
+            let n = self.track.now.fetch_add(1, Ordering::SeqCst) + 1;
+            self.track.max.fetch_max(n, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(self.sleep_ms));
+            self.track.now.fetch_sub(1, Ordering::SeqCst);
+            Ok(CollectorReport::default())
+        }
+    }
+
+    #[test]
+    fn longest_expected_first_and_cap() {
+        let ctx = crate::ctx::tests::test_ctx("order");
+        let track = Arc::new(Track::default());
+        let q = |name, expected_ms| -> Box<dyn Collector> {
+            Box::new(Q {
+                name,
+                expected_ms,
+                sleep_ms: 150,
+                track: Arc::clone(&track),
+            })
+        };
+        let cs = vec![
+            q("short", 10),
+            q("long", 5000),
+            q("mid", 300),
+            q("tie-a", 100),
+            q("tie-b", 100),
+            q("longer", 9000),
+        ];
+        let mut done = Vec::new();
+        let (e, _) = run_streaming(&ctx, cs, 2, &mut |e, complete| {
+            assert!(complete);
+            done.push(e.name.clone());
+        });
+        assert!(e.iter().all(|e| e.status == Status::Ok));
+        assert_eq!(
+            *track.started.lock().unwrap(),
+            ["longer", "long", "mid", "tie-a", "tie-b", "short"]
+        );
+        assert_eq!(track.max.load(Ordering::SeqCst), 2, "cap of 2 not respected");
+        assert_eq!(done.len(), 6);
+        // Default expected(): slow ⇒ budget/4, otherwise 1s.
+        assert_eq!(
+            T {
+                slow: true,
+                budget_ms: 8000,
+                ..t("x")
+            }
+            .expected(),
+            Duration::from_secs(2)
+        );
+        assert_eq!(t("y").expected(), Duration::from_secs(1));
+        let _ = std::fs::remove_dir_all(&ctx.staging);
+    }
+
+    /// Writes files; `slow` waits (up to 10s) until `watch` is gone from staging.
+    struct S {
+        name: &'static str,
+        expected_ms: u64,
+        budget_ms: u64,
+        files: &'static [(&'static str, usize)],
+        watch: Option<&'static str>,
+        seen_deleted: Arc<AtomicBool>,
+        hang_ms: u64,
+    }
+
+    impl Collector for S {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn budget(&self) -> Duration {
+            Duration::from_millis(self.budget_ms)
+        }
+        fn expected(&self) -> Duration {
+            Duration::from_millis(self.expected_ms)
+        }
+        fn run(&self, ctx: &Ctx) -> anyhow::Result<CollectorReport> {
+            for (rel, n) in self.files {
+                ctx.write_text(rel, &"z".repeat(*n))?;
+            }
+            if let Some(w) = self.watch {
+                let p = ctx.staging.join(w.replace('/', "\\"));
+                let end = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < end {
+                    // Handed to the writer (listed for "big") and gone from staging.
+                    let handed = ctx.files_of("big").iter().any(|f| f.path == w);
+                    if handed && !p.exists() {
+                        self.seen_deleted.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                ctx.write_text("slow/after.txt", "written after the big file was archived")?;
+            }
+            if self.hang_ms > 0 {
+                thread::sleep(Duration::from_millis(self.hang_ms));
+                // A detached, timed-out collector trying to write after the run ended.
+                let _ = ctx.write_text("hang/late.txt", "too late");
+            }
+            Ok(CollectorReport::default())
+        }
+    }
+
+    #[test]
+    fn streaming_archive_end_to_end() {
+        use crate::archive::{ArchiveWriter, Batch, BatchFile, WriterOptions};
+        use crate::model::{self, FINAL_ENTRIES};
+        install_panic_hook();
+        let ctx = crate::ctx::tests::test_ctx("stream");
+        let dest = ctx
+            .staging
+            .with_file_name(format!(
+                "{}-out.tar.zst",
+                ctx.staging.file_name().unwrap().to_string_lossy()
+            ));
+        let removed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let r2 = Arc::clone(&removed);
+        let rctx = ctx.clone();
+        let writer = ArchiveWriter::spawn(
+            &ctx.staging,
+            &dest,
+            WriterOptions {
+                level: 3,
+                ..WriterOptions::default()
+            },
+            Some(Box::new(move |rel: &str| {
+                rctx.staging_removed(rel);
+                r2.lock().unwrap().push(rel.to_string());
+            })),
+        )
+        .unwrap();
+        let seen = Arc::new(AtomicBool::new(false));
+        let s = |name: &'static str,
+                 expected_ms: u64,
+                 budget_ms: u64,
+                 files: &'static [(&'static str, usize)],
+                 watch: Option<&'static str>,
+                 hang_ms: u64|
+         -> Box<dyn Collector> {
+            Box::new(S {
+                name,
+                expected_ms,
+                budget_ms,
+                files,
+                watch,
+                seen_deleted: Arc::clone(&seen),
+                hang_ms,
+            })
+        };
+        let cs = vec![
+            s("big", 100, 20_000, &[("dumps/big.bin", 2 << 20), ("system/cim/Win32_BIOS.json", 10)], None, 0),
+            s("slow", 5000, 20_000, &[("slow/before.txt", 10)], Some("dumps/big.bin"), 0),
+            s("hang", 9000, 700, &[("hang/early.txt", 10)], None, 3_000),
+        ];
+        let mut on_done = |e: &CollectorEntry, complete: bool| {
+            writer.send(Batch {
+                label: e.name.clone(),
+                files: e
+                    .files
+                    .iter()
+                    .map(|f| BatchFile {
+                        rel: f.path.clone(),
+                        delete: complete && !model::is_analysis_input(&f.path),
+                    })
+                    .collect(),
+                ignore_cap: false,
+            });
+        };
+        let (mut entries, detached) = run_streaming(&ctx, cs, 4, &mut on_done);
+        assert!(
+            seen.load(Ordering::SeqCst),
+            "big.bin was not archived+deleted while the slow collector ran"
+        );
+        assert_eq!(entries[2].status, Status::Timeout);
+        assert_eq!(detached.pending(), ["hang"]);
+        // Analysis inputs survive until the end; the big file is gone.
+        assert!(ctx.staging.join(r"system\cim\Win32_BIOS.json").is_file());
+        assert!(!ctx.staging.join(r"dumps\big.bin").exists());
+        let (_, peak) = ctx.staged_bytes();
+        assert!(peak >= 2 << 20);
+
+        // "Analysis" writes the summary; then the end of the run.
+        let actx = ctx.scoped("analysis");
+        actx.write_text(model::SUMMARY_TXT, "summary").unwrap();
+        actx.write_text(model::SUMMARY_JSON, "{}").unwrap();
+        ctx.cancel();
+        detached.settle(&ctx, Duration::from_millis(200), &mut entries, &mut on_done);
+        assert!(entries[2].warnings.iter().any(|w| w.contains("possibly incomplete")));
+        assert!(
+            entries[2]
+                .files
+                .iter()
+                .all(|f| f.note.as_deref().is_some_and(|n| n.starts_with("possibly incomplete")))
+        );
+        let st = writer.sync();
+        assert!(st.failed.is_none());
+        ctx.write_text(model::MANIFEST_JSON, "{}").unwrap();
+        ctx.seal_all();
+        ctx.close_log();
+        writer.send(Batch {
+            label: "final".into(),
+            files: FINAL_ENTRIES
+                .iter()
+                .map(|f| BatchFile {
+                    rel: f.to_string(),
+                    delete: false,
+                })
+                .collect(),
+            ignore_cap: true,
+        });
+        let info = writer.finish().unwrap();
+        let names = crate::archive::tests::entry_names(&info.path);
+        let pos = |n: &str| names.iter().position(|x| x == n).unwrap_or_else(|| panic!("{n} missing: {names:?}"));
+        // Streamed in finishing order, timed-out collector after, final four last.
+        assert!(pos("dumps/big.bin") < pos("slow/after.txt"));
+        assert!(pos("slow/after.txt") < pos("hang/early.txt"));
+        assert_eq!(names[names.len() - 4..], FINAL_ENTRIES);
+        let unique: std::collections::HashSet<_> = names.iter().collect();
+        assert_eq!(unique.len(), names.len(), "duplicate entries: {names:?}");
+        // The detached thread wakes up after sealing: it can't write any more.
+        thread::sleep(Duration::from_millis(3_500));
+        assert!(!ctx.staging.join(r"hang\late.txt").exists());
+        assert!(removed.lock().unwrap().contains(&"dumps/big.bin".to_string()));
+        let _ = std::fs::remove_dir_all(&ctx.staging);
+        let _ = std::fs::remove_file(&info.path);
     }
 }

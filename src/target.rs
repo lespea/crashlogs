@@ -6,7 +6,9 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf, Prefix};
-use std::time::SystemTime;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -89,7 +91,11 @@ pub fn detect(cli_offline: Option<&str>) -> Detection {
 
     if let Some(arg) = cli_offline {
         let root = normalize_root(arg);
-        let error = if hive_mtime(&root).is_some() {
+        let r = root.clone();
+        let error = if with_timeout(PROBE_TIMEOUT, move || hive_mtime(&r))
+            .flatten()
+            .is_some()
+        {
             None
         } else {
             Some(format!(
@@ -118,7 +124,17 @@ pub fn detect(cli_offline: Option<&str>) -> Detection {
     };
 
     let skip = system_drive_letter();
-    let mut found = scan_for_installs(skip);
+    let (mut found, unresponsive) = scan_for_installs_detailed(skip);
+    let unresponsive_note = if unresponsive.is_empty() {
+        String::new()
+    } else {
+        let l: Vec<String> = unresponsive.iter().map(|c| format!("{c}:")).collect();
+        format!(
+            "; drive(s) {} did not answer within {}s and were skipped",
+            l.join(", "),
+            PROBE_TIMEOUT.as_secs()
+        )
+    };
     // Newest SYSTEM hive first.
     found.sort_by_key(|a| std::cmp::Reverse(a.1));
     let mut roots = found.into_iter().map(|(root, _)| root);
@@ -129,6 +145,7 @@ pub fn detect(cli_offline: Option<&str>) -> Detection {
             if !others.is_empty() {
                 reason.push_str(" (newest SYSTEM hive of several installs)");
             }
+            reason.push_str(&unresponsive_note);
             Detection {
                 target: Target::Offline { root },
                 reason,
@@ -140,7 +157,7 @@ pub fn detect(cli_offline: Option<&str>) -> Detection {
         None => Detection {
             target: Target::Live,
             reason: format!(
-                "{pe_reason}; no offline Windows found, collecting WinPE-side info only"
+                "{pe_reason}; no offline Windows found, collecting WinPE-side info only{unresponsive_note}"
             ),
             other_candidates: Vec::new(),
             winpe: true,
@@ -185,18 +202,109 @@ fn hive_mtime(root: &Path) -> Option<SystemTime> {
 }
 
 /// Drives C:..Z: (except `skip`) holding a Windows install, with the SYSTEM hive's mtime.
+#[cfg(test)]
 fn scan_for_installs(skip: Option<char>) -> Vec<(PathBuf, SystemTime)> {
-    let mut out = Vec::new();
-    for letter in existing_drive_letters() {
-        if Some(letter) == skip || letter < 'C' {
-            continue;
-        }
-        let root = drive_root(letter);
-        if let Some(mtime) = hive_mtime(&root) {
-            out.push((root, mtime));
+    scan_for_installs_detailed(skip).0
+}
+
+/// Like `scan_for_installs`, probing all drives in parallel worker threads; drives that
+/// don't answer within [`PROBE_TIMEOUT`] (a dying disk) are returned separately.
+fn scan_for_installs_detailed(skip: Option<char>) -> (Vec<(PathBuf, SystemTime)>, Vec<char>) {
+    let letters: Vec<char> = existing_drive_letters()
+        .into_iter()
+        .filter(|&l| Some(l) != skip && l >= 'C')
+        .collect();
+    let (tx, rx) = mpsc::channel();
+    let mut waiting: Vec<char> = Vec::new();
+    for letter in letters {
+        let tx = tx.clone();
+        let spawned = thread::Builder::new()
+            .name(format!("probe-{letter}"))
+            .spawn(move || {
+                let root = drive_root(letter);
+                let _ = tx.send((letter, hive_mtime(&root).map(|m| (root, m))));
+            });
+        if spawned.is_ok() {
+            waiting.push(letter);
         }
     }
-    out
+    drop(tx);
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let mut out = Vec::new();
+    while !waiting.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok((letter, found)) => {
+                waiting.retain(|&l| l != letter);
+                out.extend(found);
+            }
+            Err(_) => break,
+        }
+    }
+    out.sort();
+    (out, waiting)
+}
+
+/// How long a drive probe (hive lookup, writability, volume info) may take.
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Run `f` on a worker thread; `None` if it doesn't finish within `timeout` (the thread is
+/// then abandoned, e.g. stuck on a dying disk).
+pub fn with_timeout<T: Send + 'static>(
+    timeout: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("probe".into())
+        .spawn(move || {
+            let _ = tx.send(f());
+        })
+        .ok()?;
+    rx.recv_timeout(timeout).ok()
+}
+
+/// `dir` exists and a file can be created in it, answered within [`PROBE_TIMEOUT`].
+pub fn probe_writable(dir: &Path) -> bool {
+    let d = dir.to_path_buf();
+    with_timeout(PROBE_TIMEOUT, move || d.is_dir() && is_writable(&d)).unwrap_or(false)
+}
+
+/// File system name (`NTFS`, `FAT32`, `exFAT`, ...) of the volume holding `path`, via
+/// GetVolumePathNameW + GetVolumeInformationW, within [`PROBE_TIMEOUT`].
+pub fn volume_fs_name(path: &Path) -> Option<String> {
+    let p = path.to_path_buf();
+    with_timeout(PROBE_TIMEOUT, move || volume_fs_name_now(&p)).flatten()
+}
+
+fn volume_fs_name_now(path: &Path) -> Option<String> {
+    use windows::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+    use windows::core::{HSTRING, PCWSTR};
+    let mut root = [0u16; 1024];
+    // SAFETY: buffers are valid for their lengths; the HSTRING outlives the calls.
+    unsafe {
+        GetVolumePathNameW(&HSTRING::from(path), &mut root).ok()?;
+        let mut fs_name = [0u16; 64];
+        GetVolumeInformationW(
+            PCWSTR(root.as_ptr()),
+            None,
+            None,
+            None,
+            None,
+            Some(&mut fs_name),
+        )
+        .ok()?;
+        let n = fs_name.iter().position(|&c| c == 0).unwrap_or(fs_name.len());
+        Some(String::from_utf16_lossy(&fs_name[..n]))
+    }
+}
+
+/// Part size limit for an output file system: FAT/FAT12/FAT16/FAT32 can't hold files of
+/// 4 GiB or more, so parts stay below 3.9 GiB. exFAT, NTFS, ReFS, ...: no limit.
+pub fn max_part_bytes_for_fs(fs: &str) -> Option<u64> {
+    let f = fs.to_ascii_uppercase();
+    (f == "FAT" || f == "FAT12" || f == "FAT16" || f == "FAT32" || f == "VFAT")
+        .then_some(crate::archive::FAT_MAX_PART_BYTES)
 }
 
 /// "E", "e:", "E:\", "E:/" → `E:\`; anything else is taken as a directory path.
@@ -315,8 +423,9 @@ pub fn is_writable(dir: &Path) -> bool {
 pub fn choose_output_dir(cli_out: Option<&Path>, det: &Detection) -> anyhow::Result<OutputChoice> {
     let mut warnings = Vec::new();
     if let Some(out) = cli_out {
-        let _ = fs::create_dir_all(out);
-        if out.is_dir() && is_writable(out) {
+        let o = out.to_path_buf();
+        let _ = with_timeout(PROBE_TIMEOUT, move || fs::create_dir_all(o));
+        if probe_writable(out) {
             return Ok(OutputChoice {
                 dir: absolute(out),
                 reason: "--out given".into(),
@@ -329,6 +438,20 @@ pub fn choose_output_dir(cli_out: Option<&Path>, det: &Detection) -> anyhow::Res
         ));
     }
 
+    for (dir, reason) in output_candidates(det) {
+        if probe_writable(&dir) {
+            return Ok(OutputChoice {
+                dir,
+                reason,
+                warnings,
+            });
+        }
+    }
+    anyhow::bail!("no writable output directory found; use --out DIR")
+}
+
+/// Default output locations in order of preference, with the reason (not probed).
+pub fn output_candidates(det: &Detection) -> Vec<(PathBuf, String)> {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
@@ -377,17 +500,90 @@ pub fn choose_output_dir(cli_out: Option<&Path>, det: &Detection) -> anyhow::Res
         std::env::temp_dir(),
         "%TEMP% (no better location writable)".into(),
     ));
+    candidates
+}
 
-    for (dir, reason) in candidates {
-        if dir.is_dir() && is_writable(&dir) {
-            return Ok(OutputChoice {
-                dir,
-                reason,
-                warnings,
-            });
-        }
+/// Where the staging dir may go, in order of preference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagingCandidate {
+    pub base: PathBuf,
+    /// Dir name: `crashlogs-<ts>` (false) or `crashlogs-<ts>.staging` (true).
+    pub dot_staging: bool,
+    pub reason: String,
+    /// Set when this is the offline target's own drive (last resort).
+    pub warning: Option<String>,
+}
+
+/// Minimum free space for using the WinPE RAM disk (`X:\...\Temp`) as staging.
+const MIN_PE_STAGING_FREE: u64 = 1 << 30;
+
+/// Staging locations. Live: `%TEMP%`, then next to the output. Offline/WinPE (WinPE's
+/// %TEMP% is a small RAM disk): next to the output unless that is on the offline target,
+/// then any other writable drive (not the WinPE drive, not the target), then `%TEMP%` if
+/// it has >= 1 GiB free, and only as a last resort the target drive (with a warning: the
+/// disk under investigation may be failing). Writability is probed with a timeout.
+pub fn staging_candidates(det: &Detection, out_dir: &Path) -> Vec<StagingCandidate> {
+    let cand = |base: PathBuf, dot_staging, reason: &str| StagingCandidate {
+        base,
+        dot_staging,
+        reason: reason.to_string(),
+        warning: None,
+    };
+    if !(det.target.is_offline() || det.winpe) {
+        return vec![
+            cand(std::env::temp_dir(), false, "%TEMP%"),
+            cand(out_dir.to_path_buf(), true, "next to the output (%TEMP% not writable)"),
+        ];
     }
-    anyhow::bail!("no writable output directory found; use --out DIR")
+    let pe_drive = if det.winpe {
+        system_drive_letter()
+    } else {
+        None
+    };
+    let target_drive = det
+        .target
+        .is_offline()
+        .then(|| det.target.drive_letter())
+        .flatten();
+    let mut v = Vec::new();
+    if target_drive.is_none() || drive_letter(out_dir) != target_drive {
+        v.push(cand(out_dir.to_path_buf(), true, "next to the output"));
+    }
+    for letter in existing_drive_letters() {
+        if letter < 'C' || Some(letter) == pe_drive || Some(letter) == target_drive {
+            continue;
+        }
+        let root = drive_root(letter);
+        if drive_letter(out_dir) == Some(letter) || !probe_writable(&root) {
+            continue;
+        }
+        v.push(cand(root, true, "a writable drive that is not the offline target"));
+    }
+    let tmp = std::env::temp_dir();
+    let t = tmp.clone();
+    let tmp_free = with_timeout(PROBE_TIMEOUT, move || crate::ctx::free_space(&t))
+        .flatten()
+        .map_or(0, |(free, _)| free);
+    if tmp_free >= MIN_PE_STAGING_FREE && drive_letter(&tmp) != target_drive {
+        v.push(cand(tmp, false, "%TEMP% (no other writable drive)"));
+    }
+    if let Some(l) = target_drive {
+        let base = if drive_letter(out_dir) == Some(l) {
+            out_dir.to_path_buf()
+        } else {
+            det.target.root()
+        };
+        v.push(StagingCandidate {
+            base,
+            dot_staging: true,
+            reason: "the offline target drive (no other writable drive)".into(),
+            warning: Some(format!(
+                "staging is on the offline target drive {l}: (no other writable drive found); \
+                 if that disk is failing, writing to it can make things worse"
+            )),
+        });
+    }
+    v
 }
 
 fn absolute(p: &Path) -> PathBuf {
@@ -462,6 +658,55 @@ mod tests {
             !scan_for_installs(Some(sys))
                 .iter()
                 .any(|(r, _)| drive_letter(r) == Some(sys))
+        );
+    }
+
+    #[test]
+    fn volume_and_parts() {
+        let fs_name = volume_fs_name(&std::env::temp_dir()).expect("fs name");
+        assert!(!fs_name.is_empty());
+        assert_eq!(
+            max_part_bytes_for_fs("FAT32"),
+            Some(crate::archive::FAT_MAX_PART_BYTES)
+        );
+        const { assert!(crate::archive::FAT_MAX_PART_BYTES < 4 * (1 << 30)) };
+        assert_eq!(max_part_bytes_for_fs("NTFS"), None);
+        assert_eq!(max_part_bytes_for_fs("exFAT"), None);
+        assert_eq!(with_timeout(Duration::from_millis(50), || 7), Some(7));
+        assert_eq!(
+            with_timeout(Duration::from_millis(50), || thread::sleep(
+                Duration::from_secs(2)
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn staging_never_on_target_unless_last() {
+        let det = |target: Target, winpe| Detection {
+            target,
+            reason: "t".into(),
+            other_candidates: vec![],
+            winpe,
+            error: None,
+        };
+        let live = staging_candidates(&det(Target::Live, false), Path::new(r"D:\out"));
+        assert_eq!(live[0].base, std::env::temp_dir());
+        assert!(live.iter().all(|c| c.warning.is_none()));
+
+        let sys = drive_letter(&host_windows_dir()).unwrap();
+        let target = Target::Offline {
+            root: drive_root(sys),
+        };
+        let out = drive_root(sys).join("out");
+        let c = staging_candidates(&det(target, false), &out);
+        let (last, rest) = c.split_last().unwrap();
+        assert!(last.warning.is_some(), "{c:?}");
+        assert_eq!(drive_letter(&last.base), Some(sys));
+        assert!(
+            rest.iter()
+                .all(|c| drive_letter(&c.base) != Some(sys) && c.warning.is_none()),
+            "{c:?}"
         );
     }
 
