@@ -47,6 +47,7 @@ pub mod cli;
 pub mod collectors;
 pub mod ctx;
 pub mod model;
+pub mod report;
 pub mod runner;
 pub mod sensors;
 pub mod stress;
