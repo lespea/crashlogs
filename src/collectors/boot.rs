@@ -2,13 +2,20 @@
 //! `model` consts `SRT_DIR`, `NTBTLOG_TXT`, `PANTHER_DIR`, `BCDEDIT_ENUM_ALL_TXT`,
 //! `REAGENTC_INFO_TXT`, `BOOTSTAT_JSON`, `CHKDSK_SCAN_TXT`, plus [`SRT_SESSIONS_JSON`] and
 //! [`REAGENT_XML`] defined here). Works live and offline: files come from `ctx.target`, tools
-//! (`bcdedit`, `reagentc`, `chkdsk`) from the running OS via `ctx.tool(..)`.
+//! (`bcdedit`, `reagentc`, `fsutil`, `chkdsk`) from the running OS via `ctx.tool(..)`.
+//!
+//! Nothing here may modify the target: every tool is run in a query/read-only form.
 //!
 //! Three collectors:
 //! - [`BootFiles`] (both modes): Startup Repair logs (+ parsed [`SrtTrail`]), ntbtlog,
 //!   Panther setup logs, `bootstat.dat`/registry hive metadata, `ReAgent.xml`.
-//! - [`BootConfig`] (both modes): `bcdedit /enum all /v`; `reagentc /info` live only.
-//! - [`ChkdskScan`] (only with `--deep`): `chkdsk <drive>: /scan` (read-only online scan).
+//! - [`BootConfig`] (both modes): `bcdedit /enum all /v`; offline also the target's own
+//!   `Boot\BCD` via `bcdedit /store` on a temporary COPY of the hive (never the original);
+//!   `reagentc /info` live only.
+//! - [`DiskCheck`] (only with `--deep`, only when the target root is a drive root `X:\`):
+//!   `fsutil dirty query X:`, `fsutil repair state X:` and a read-only `chkdsk X:` (no
+//!   switches), all into [`CHKDSK_SCAN_TXT`] in `===== <command> =====` sections. `chkdsk /scan`
+//!   is deliberately NOT used: it repairs online by default (see [`disk_check_commands`]).
 //!
 //! `boot/bootstat.json` ([`BOOTSTAT_JSON`]) is a JSON array of `FileInventoryEntry`, one per
 //! path checked: `<windows>\bootstat.dat`, then for each hive in [`HIVES`]
@@ -19,14 +26,15 @@
 //! `0 bytes: bootstat.dat is empty (suspicious)`, `modified in the future ...`,
 //! `modified before 2000 ...`; RegBack files of 0 bytes get a `0 bytes (normal: ...)` note.
 
+use std::ffi::OsString;
 use std::fs::{self, Metadata};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use crate::ctx::{CopyLimits, Ctx, MB, Oversize, TreeLimits, decode_text, rfc3339};
+use crate::ctx::{CopyLimits, Ctx, MB, Oversize, TreeLimits, decode_text, open_shared, rfc3339};
 use crate::model::{
     BCDEDIT_ENUM_ALL_TXT, BOOTSTAT_JSON, CHKDSK_SCAN_TXT, FileInventoryEntry, NTBTLOG_TXT,
     PANTHER_DIR, REAGENTC_INFO_TXT, SRT_DIR,
@@ -44,12 +52,13 @@ const NTBTLOG_CAP: u64 = 20 * MB;
 const BCDEDIT_TIMEOUT: Duration = Duration::from_secs(60);
 const REAGENTC_TIMEOUT: Duration = Duration::from_secs(90);
 const CHKDSK_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+const FSUTIL_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn collectors() -> Vec<Box<dyn Collector>> {
     vec![
         Box::new(BootFiles),
         Box::new(BootConfig),
-        Box::new(ChkdskScan),
+        Box::new(DiskCheck),
     ]
 }
 
@@ -143,12 +152,15 @@ enum SrtState {
 
 /// `Key: value` / `Key = value` with a case-insensitive key; returns the trimmed value.
 /// The key must be followed by optional spaces and then `:` or `=` (or the end of line).
+///
+/// Char-safe on any input: `split_at_checked` returns `None` instead of panicking when
+/// `key.len()` lands inside a multi-byte character (localized or mis-decoded logs).
 fn srt_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let head = line.get(..key.len())?;
+    let (head, rest) = line.split_at_checked(key.len())?;
     if !head.eq_ignore_ascii_case(key) {
         return None;
     }
-    let rest = line[key.len()..].trim_start();
+    let rest = rest.trim_start();
     if rest.is_empty() {
         return Some("");
     }
@@ -156,17 +168,25 @@ fn srt_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     Some(rest.trim())
 }
 
+/// Byte range of the first ASCII-case-insensitive occurrence of the ASCII `needle` in
+/// `hay`. Both ends are char boundaries of `hay` (the match is ASCII-only).
+fn find_ascii_ci(hay: &str, needle: &str) -> Option<(usize, usize)> {
+    let (h, n) = (hay.as_bytes(), needle.as_bytes());
+    if n.is_empty() || n.len() > h.len() {
+        return None;
+    }
+    (0..=h.len() - n.len())
+        .find(|&i| h[i..i + n.len()].eq_ignore_ascii_case(n))
+        .map(|i| (i, i + n.len()))
+}
+
 /// `Completed successfully. Error code =  0x0` → (`Completed successfully`, `Some("0x0")`).
 fn split_result(v: &str) -> (String, Option<String>) {
-    const KEY: &str = "error code";
-    // ASCII lowercase keeps byte offsets intact.
-    match v.to_ascii_lowercase().find(KEY) {
-        Some(i) => {
-            let result = v[..i].trim().trim_end_matches(['.', ',', ';']).trim();
-            let code = v[i + KEY.len()..]
-                .trim_start()
-                .trim_start_matches([':', '='])
-                .trim();
+    let parts = find_ascii_ci(v, "error code").and_then(|(s, e)| Some((v.get(..s)?, v.get(e..)?)));
+    match parts {
+        Some((before, after)) => {
+            let result = before.trim().trim_end_matches(['.', ',', ';']).trim();
+            let code = after.trim_start().trim_start_matches([':', '=']).trim();
             (
                 result.to_string(),
                 (!code.is_empty()).then(|| code.to_string()),
@@ -910,16 +930,9 @@ impl Collector for BootConfig {
 
         if ctx.target.is_offline() {
             // Legacy BIOS installs keep the BCD on the Windows volume itself.
-            let store = ctx.target.root().join(r"Boot\BCD");
-            if store.is_file() {
-                let s = store.display().to_string();
-                run_bcdedit(
-                    ctx,
-                    &mut r,
-                    BCDEDIT_TARGET_STORE_TXT,
-                    &["/store", &s, "/enum", "all", "/v"],
-                    "bcdedit /store <target>\\Boot\\BCD",
-                );
+            let boot_dir = ctx.target.root().join("Boot");
+            if boot_dir.join("BCD").is_file() {
+                target_bcd_store(ctx, &mut r, &boot_dir);
             }
             r.note(
                 "reagentc /info skipped offline (it describes the running OS); see boot/ReAgent.xml for the offline install's WinRE config",
@@ -983,32 +996,260 @@ fn run_bcdedit(ctx: &Ctx, r: &mut CollectorReport, rel: &str, args: &[&str], wha
     }
 }
 
+/// `bcdedit` arguments to dump the store at `store` (always a scratch COPY, see
+/// [`target_bcd_store`]).
+fn bcdedit_store_args(store: &Path) -> Vec<OsString> {
+    vec![
+        "/store".into(),
+        store.as_os_str().to_owned(),
+        "/enum".into(),
+        "all".into(),
+        "/v".into(),
+    ]
+}
+
+/// The BCD hive and its transaction logs in `boot_dir`: `BCD` first, then `BCD.LOG*`
+/// (`BCD.LOG`, `BCD.LOG1`, `BCD.LOG2`), in name order. Empty if there is no `BCD` file.
+fn bcd_store_files(boot_dir: &Path) -> Vec<PathBuf> {
+    let bcd = boot_dir.join("BCD");
+    if !bcd.is_file() {
+        return Vec::new();
+    }
+    let mut logs: Vec<PathBuf> = fs::read_dir(boot_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("BCD.LOG")
+        })
+        .map(|e| e.path())
+        .collect();
+    logs.sort();
+    let mut out = vec![bcd];
+    out.extend(logs);
+    out
+}
+
+/// A scratch directory deleted (recursively) on drop.
+struct ScratchDir(PathBuf);
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Create an empty scratch directory for the BCD copy. It must NOT be under `ctx.staging`
+/// (the hive copy must never be archived) and should not be on the target: `%TEMP%` first
+/// (the RAM disk in WinRE), else a sibling of the staging directory.
+// TODO(integrator): switch to `ctx.scratch_dir` once it exists.
+fn bcd_scratch_dir(ctx: &Ctx) -> io::Result<ScratchDir> {
+    let unique = format!(
+        "crashlogs-bcd-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let mut candidates = vec![std::env::temp_dir().join(&unique)];
+    if let Some(parent) = ctx.staging.parent() {
+        candidates.push(parent.join(&unique));
+    }
+    let mut last_err = io::Error::other("no scratch location");
+    for dir in candidates {
+        if dir.starts_with(&ctx.staging) {
+            continue;
+        }
+        match fs::create_dir_all(&dir) {
+            Ok(()) => return Ok(ScratchDir(dir)),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+/// Copy `files` (the hive first) into `dest`, reading with shared access so nothing on the
+/// source is locked or modified. Returns the path of the copied hive.
+fn copy_bcd_store(files: &[PathBuf], dest: &Path) -> io::Result<PathBuf> {
+    let mut hive = None;
+    for src in files {
+        let name = src
+            .file_name()
+            .ok_or_else(|| io::Error::other(format!("{} has no file name", src.display())))?;
+        let dst = dest.join(name);
+        let mut from = open_shared(src)?;
+        let mut to = fs::File::create(&dst)?;
+        io::copy(&mut from, &mut to)?;
+        hive.get_or_insert(dst);
+    }
+    hive.ok_or_else(|| io::Error::other("no BCD file to copy"))
+}
+
+/// `bcdedit /store` on a COPY of `<root>\Boot\BCD` (+ `BCD.LOG*`). Loading a hive with
+/// `/store` opens it read-write (log replay/flush can write to it), so the target's own
+/// store is never handed to bcdedit. The copy lives outside staging and is deleted after.
+fn target_bcd_store(ctx: &Ctx, r: &mut CollectorReport, boot_dir: &Path) {
+    const WHAT: &str = "bcdedit /store <copy of target Boot\\BCD>";
+    if ctx.is_cancelled() {
+        r.note(format!("{WHAT} skipped: run is shutting down"));
+        return;
+    }
+    let files = bcd_store_files(boot_dir);
+    if files.is_empty() {
+        return;
+    }
+    let scratch = match bcd_scratch_dir(ctx) {
+        Ok(s) => s,
+        Err(e) => {
+            r.warn(format!("{WHAT}: no scratch directory for the copy: {e}"));
+            return;
+        }
+    };
+    let copy = match copy_bcd_store(&files, &scratch.0) {
+        Ok(p) => p,
+        Err(e) => {
+            r.warn(format!(
+                "{WHAT}: copying {} failed: {e}{}",
+                boot_dir.join("BCD").display(),
+                deny_hint(ctx)
+            ));
+            return;
+        }
+    };
+    ctx.log(format!(
+        "copied {} file(s) of {} to {}",
+        files.len(),
+        boot_dir.display(),
+        scratch.0.display()
+    ));
+    match ctx.run_cmd(
+        BCDEDIT_TARGET_STORE_TXT,
+        "bcdedit",
+        &bcdedit_store_args(&copy),
+        BCDEDIT_TIMEOUT,
+    ) {
+        Ok(out) => {
+            let header = format!(
+                "[crashlogs] bcdedit /store <copy> /enum all /v, where <copy> is a temporary copy of {} ({} file(s): {})\n\n",
+                boot_dir.join("BCD").display(),
+                files.len(),
+                files
+                    .iter()
+                    .filter_map(|f| f.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            let text = format!("{header}{}", out.to_file_text(BCDEDIT_TIMEOUT));
+            if let Err(e) = ctx.write_text(BCDEDIT_TARGET_STORE_TXT, &text) {
+                r.warn(format!("{WHAT}: writing output failed: {e:#}"));
+            }
+            if !out.success() {
+                r.warn(format!(
+                    "{WHAT} failed ({}){}: {}",
+                    exit_text(&out),
+                    deny_hint(ctx),
+                    first_line(&out.stdout, &out.stderr)
+                ));
+            }
+        }
+        Err(e) => r.warn(format!("{WHAT}: {e:#}")),
+    }
+    drop(scratch);
+}
+
 // =============================================================================================
-// Collector 3: chkdsk /scan (--deep)
+// Collector 3: read-only disk check (--deep): fsutil queries + plain chkdsk
 // =============================================================================================
 
-struct ChkdskScan;
+struct DiskCheck;
 
-impl Collector for ChkdskScan {
+/// Drive letter of `p` only if `p` IS a drive root (`X:\`, `\\?\X:\`), not a folder on it.
+/// `--offline D:\some\dir` must not trigger a check of all of `D:`.
+fn drive_root_letter(p: &Path) -> Option<char> {
+    let mut comps = p.components();
+    let letter = match comps.next()? {
+        Component::Prefix(pre) => match pre.kind() {
+            Prefix::Disk(l) | Prefix::VerbatimDisk(l) if l.is_ascii_alphabetic() => {
+                (l as char).to_ascii_uppercase()
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if comps.next() != Some(Component::RootDir) {
+        return None;
+    }
+    comps.all(|c| c == Component::CurDir).then_some(letter)
+}
+
+/// One command of [`DiskCheck`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DiskCommand {
+    program: &'static str,
+    args: Vec<String>,
+    timeout: Duration,
+}
+
+impl DiskCommand {
+    fn display(&self) -> String {
+        format!("{} {}", self.program, self.args.join(" "))
+    }
+}
+
+/// The read-only disk checks for drive `letter`, in run order (fast queries first).
+///
+/// Why these and not `chkdsk /scan` (Microsoft Learn, "chkdsk" and "fsutil dirty"/"fsutil
+/// repair" command references, windows-server/administration/windows-commands):
+/// - `chkdsk` docs: "If used without parameters, chkdsk displays only the status of the volume
+///   and doesn't fix any errors. If used with the /f, /r, /x, or /b parameters, it fixes
+///   errors on the volume." and "Chkdsk corrects logical disk errors only if you specify the
+///   /f parameter"; the Shadow Copies remark calls it "Read-only mode (without parameters)".
+///   That holds for any volume, in use (live C:) or not (offline target in WinRE). On an
+///   in-use volume it "might report spurious errors because it can't lock the drive".
+/// - `/scan` is NOT read-only: `/forceofflinefix` ("must be used with /scan") is documented
+///   as "Bypass all online repair; all defects found are queued for offline repair (for
+///   example, chkdsk /spotfix)", i.e. plain `/scan` repairs online by default and queues what
+///   it cannot fix for an offline repair (spot fix, run by autochk at the next boot).
+/// - `fsutil dirty query` only reads the dirty bit (`set` would write it); `fsutil repair
+///   state` "Queries the corruption state of the system or for a given volume" (`set`,
+///   `initiate`, `wait` are the changing/waiting subcommands, never used here).
+///
+/// Never add `/f /r /x /b /scan /spotfix /sdcleanup /offlinescanandfix /forceofflinefix
+/// /markclean /perf /l` here; the tests enforce that.
+fn disk_check_commands(letter: char) -> Vec<DiskCommand> {
+    let drive = format!("{}:", letter.to_ascii_uppercase());
+    let cmd = |program, args: &[&str], timeout| DiskCommand {
+        program,
+        args: args.iter().map(|a| a.to_string()).collect(),
+        timeout,
+    };
+    vec![
+        cmd("fsutil", &["dirty", "query", &drive], FSUTIL_TIMEOUT),
+        cmd("fsutil", &["repair", "state", &drive], FSUTIL_TIMEOUT),
+        cmd("chkdsk", &[&drive], CHKDSK_TIMEOUT),
+    ]
+}
+
+impl Collector for DiskCheck {
     fn name(&self) -> &'static str {
-        "chkdsk /scan"
+        "Disk check (read-only chkdsk, fsutil)"
     }
 
     fn applies(&self, ctx: &Ctx) -> Applicability {
-        if !ctx.flags.deep {
-            Applicability::Skip("needs --deep".into())
-        } else if ctx.target.drive_letter().is_none() {
-            Applicability::Skip(format!(
-                "target {} is not a drive root",
-                ctx.target.root().display()
-            ))
-        } else {
-            Applicability::Yes
-        }
+        disk_check_applies(ctx.flags.deep, &ctx.target.root())
     }
 
     fn budget(&self) -> Duration {
-        CHKDSK_TIMEOUT + Duration::from_secs(60)
+        disk_check_commands('C')
+            .iter()
+            .map(|c| c.timeout)
+            .sum::<Duration>()
+            + Duration::from_secs(60)
     }
 
     fn slow(&self) -> bool {
@@ -1017,34 +1258,99 @@ impl Collector for ChkdskScan {
 
     fn run(&self, ctx: &Ctx) -> anyhow::Result<CollectorReport> {
         let mut r = CollectorReport::default();
-        let Some(letter) = ctx.target.drive_letter() else {
-            r.note("no drive letter for the target; chkdsk skipped");
+        let root = ctx.target.root();
+        let Some(letter) = drive_root_letter(&root) else {
+            r.note(format!(
+                "target {} is not a drive root; disk check skipped",
+                root.display()
+            ));
             return Ok(r);
         };
-        let drive = format!("{letter}:");
-        // Read-only online scan: no /f, /r, /spotfix or /offlinescanandfix.
-        let mut out = ctx.run_cmd(
-            "chkdsk",
-            "chkdsk",
-            &[drive.as_str(), "/scan"],
-            CHKDSK_TIMEOUT,
-        )?;
-        out.stdout = collapse_progress(&out.stdout);
-        ctx.write_text(CHKDSK_SCAN_TXT, &out.to_file_text(CHKDSK_TIMEOUT))?;
-        // chkdsk: 0 = clean, 1 = errors found and fixed, 2 = cleanup, 3 = could not run or
-        // errors found (not fixed).
-        let verdict = chkdsk_verdict(&out.stdout, &out.stderr);
-        if out.success() {
-            r.note(format!("chkdsk {drive} /scan: {verdict}"));
-        } else {
-            r.warn(format!(
-                "chkdsk {drive} /scan: {}{}: {verdict}",
-                exit_text(&out),
-                deny_hint(ctx),
-            ));
+        let mut text = String::new();
+        for c in disk_check_commands(letter) {
+            let title = c.display();
+            text.push_str(&format!("===== {title} =====\n"));
+            if ctx.is_cancelled() {
+                text.push_str("[crashlogs] skipped: run is shutting down\n\n");
+                r.note(format!("{title} skipped: run is shutting down"));
+                continue;
+            }
+            match ctx.run_cmd(&title, c.program, &c.args, c.timeout) {
+                Ok(mut out) => {
+                    if c.program == "chkdsk" {
+                        out.stdout = collapse_progress(&out.stdout);
+                    }
+                    text.push_str(out.to_file_text(c.timeout).trim_end());
+                    text.push_str("\n\n");
+                    report_disk_command(ctx, &mut r, &c, &out);
+                }
+                Err(e) => {
+                    text.push_str(&format!("[crashlogs] could not run: {e:#}\n\n"));
+                    r.warn(format!("{title}: {e:#}"));
+                }
+            }
+            // Rewrite after every command so a later timeout keeps the earlier sections.
+            ctx.write_text(CHKDSK_SCAN_TXT, &text)?;
         }
         Ok(r)
     }
+}
+
+fn disk_check_applies(deep: bool, root: &Path) -> Applicability {
+    if !deep {
+        Applicability::Skip("needs --deep".into())
+    } else if drive_root_letter(root).is_none() {
+        Applicability::Skip(format!(
+            "target {} is not a drive root (X:\\)",
+            root.display()
+        ))
+    } else {
+        Applicability::Yes
+    }
+}
+
+fn report_disk_command(
+    ctx: &Ctx,
+    r: &mut CollectorReport,
+    c: &DiskCommand,
+    out: &crate::ctx::CmdOutput,
+) {
+    let title = c.display();
+    if c.program == "chkdsk" {
+        // chkdsk: 0 = clean, 2 = cleanup needed (not done, no /f), 3 = could not run or
+        // errors found (not fixed, no /f). 1 (= fixed) cannot happen without /f.
+        let verdict = chkdsk_verdict(&out.stdout, &out.stderr);
+        match out.status {
+            _ if out.timed_out => r.warn(format!(
+                "{title} (read-only check): {}: {verdict}",
+                exit_text(out)
+            )),
+            Some(0) => r.note(format!("{title} (read-only check): {verdict}")),
+            Some(2) | Some(3) if is_chkdsk_result(&verdict) => r.note(format!(
+                "{title} (read-only check, exit {}): {verdict}",
+                out.status.unwrap_or_default()
+            )),
+            _ => r.warn(format!(
+                "{title} (read-only check): {}{}: {verdict}",
+                exit_text(out),
+                deny_hint(ctx),
+            )),
+        }
+    } else if out.success() {
+        r.note(format!("{title}: {}", first_line(&out.stdout, &out.stderr)));
+    } else {
+        r.warn(format!(
+            "{title} failed ({}){}: {}",
+            exit_text(out),
+            deny_hint(ctx),
+            first_line(&out.stdout, &out.stderr)
+        ));
+    }
+}
+
+/// The verdict line is a real scan result (not an "Access Denied" style failure).
+fn is_chkdsk_result(verdict: &str) -> bool {
+    verdict.to_ascii_lowercase().contains("found")
 }
 
 /// chkdsk redraws progress with `\r`; keep only the final text of each line.
@@ -1581,13 +1887,342 @@ Startup Repair has tried several times but still cannot determine the cause of t
     }
 
     #[test]
-    fn chkdsk_applicability() {
+    fn disk_check_applicability() {
         let base = std::env::temp_dir().join(format!("crashlogs-boot-chk-{}", std::process::id()));
         let ctx = offline_ctx(&base.join("r"), &base.join("s"));
         assert_eq!(
-            ChkdskScan.applies(&ctx),
+            DiskCheck.applies(&ctx),
             Applicability::Skip("needs --deep".into())
         );
         let _ = fs::remove_dir_all(&base);
+
+        // Only a drive root qualifies (review #13: `--offline D:\some\dir --deep`).
+        assert_eq!(
+            disk_check_applies(true, Path::new(r"D:\")),
+            Applicability::Yes
+        );
+        assert_eq!(
+            disk_check_applies(true, Path::new(r"\\?\e:\")),
+            Applicability::Yes
+        );
+        assert!(matches!(
+            disk_check_applies(true, Path::new(r"D:\some\dir")),
+            Applicability::Skip(s) if s.contains("not a drive root")
+        ));
+        assert!(matches!(
+            disk_check_applies(false, Path::new(r"D:\")),
+            Applicability::Skip(s) if s == "needs --deep"
+        ));
+    }
+
+    #[test]
+    fn drive_root_rule() {
+        for (p, want) in [
+            (r"D:\", Some('D')),
+            (r"e:\", Some('E')),
+            ("E:/", Some('E')),
+            (r"\\?\F:\", Some('F')),
+            (r"D:\.", Some('D')),
+            (r"D:\some\dir", None),
+            (r"D:\Windows", None),
+            (r"\\?\F:\x", None),
+            ("D:", None),
+            ("D:relative", None),
+            (r"\\server\share\", None),
+            (r"\\?\Volume{0b1c2d3e-0000-0000-0000-000000000000}\", None),
+            (r"\Windows", None),
+            ("relative", None),
+            ("", None),
+        ] {
+            assert_eq!(drive_root_letter(Path::new(p)), want, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn disk_check_command_lines_are_read_only() {
+        let cmds = disk_check_commands('d');
+        let lines: Vec<(&str, Vec<&str>)> = cmds
+            .iter()
+            .map(|c| (c.program, c.args.iter().map(String::as_str).collect()))
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                ("fsutil", vec!["dirty", "query", "D:"]),
+                ("fsutil", vec!["repair", "state", "D:"]),
+                ("chkdsk", vec!["D:"]),
+            ]
+        );
+        assert_eq!(cmds[2].display(), "chkdsk D:");
+        assert_eq!(cmds[2].timeout, CHKDSK_TIMEOUT);
+        // No switch that repairs, schedules a repair, or sets state may ever appear.
+        const FORBIDDEN: &[&str] = &[
+            "/f",
+            "/r",
+            "/x",
+            "/b",
+            "/i",
+            "/c",
+            "/l",
+            "/scan",
+            "/spotfix",
+            "/sdcleanup",
+            "/offlinescanandfix",
+            "/forceofflinefix",
+            "/perf",
+            "/markclean",
+            "/freeorphanedchains",
+            "set",
+            "initiate",
+            "wait",
+            "enumerate",
+        ];
+        for c in &cmds {
+            for a in &c.args {
+                let a = a.to_ascii_lowercase();
+                assert!(
+                    !FORBIDDEN
+                        .iter()
+                        .any(|f| a == *f || a.starts_with(&format!("{f}:"))),
+                    "{} has forbidden arg {a}",
+                    c.display()
+                );
+            }
+        }
+        assert!(DiskCheck.budget() > CHKDSK_TIMEOUT + 2 * FSUTIL_TIMEOUT);
+    }
+
+    #[test]
+    fn chkdsk_exit_codes() {
+        let ctx_base =
+            std::env::temp_dir().join(format!("crashlogs-boot-exit-{}", std::process::id()));
+        let ctx = offline_ctx(&ctx_base.join("r"), &ctx_base.join("s"));
+        let chk = &disk_check_commands('C')[2];
+        let out = |status, stdout: &str| crate::ctx::CmdOutput {
+            status,
+            stdout: stdout.into(),
+            stderr: String::new(),
+            timed_out: false,
+            duration: Duration::ZERO,
+        };
+        let mut r = CollectorReport::default();
+        report_disk_command(
+            &ctx,
+            &mut r,
+            chk,
+            &out(
+                Some(3),
+                "Windows has found problems with the file system.\nRun CHKDSK with the /F (fix) option to correct these.\n",
+            ),
+        );
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert!(r.notes[0].contains("exit 3") && r.notes[0].contains("found problems"));
+        report_disk_command(
+            &ctx,
+            &mut r,
+            chk,
+            &out(
+                Some(3),
+                "Access Denied as you do not have sufficient privileges or\nthe disk may be locked by another process.\n",
+            ),
+        );
+        assert_eq!(r.warnings.len(), 1);
+        let dirty = &disk_check_commands('C')[0];
+        report_disk_command(
+            &ctx,
+            &mut r,
+            dirty,
+            &out(Some(1), "Error 5: Access is denied.\r\n"),
+        );
+        assert_eq!(r.warnings.len(), 2);
+        assert!(
+            r.warnings[1].contains("Error 5: Access is denied."),
+            "{:?}",
+            r.warnings
+        );
+        report_disk_command(
+            &ctx,
+            &mut r,
+            dirty,
+            &out(Some(0), "Volume - C: is NOT Dirty\r\n"),
+        );
+        assert!(r.notes.last().unwrap().ends_with("is NOT Dirty"));
+        let _ = fs::remove_dir_all(&ctx_base);
+    }
+
+    #[test]
+    fn bcd_store_is_copied_not_used_in_place() {
+        let base = std::env::temp_dir().join(format!(
+            "crashlogs-boot-bcd-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let boot = base.join(r"root\Boot");
+        put(&boot.join("BCD"), b"regf-hive");
+        put(&boot.join("BCD.LOG"), b"log0");
+        put(&boot.join("BCD.LOG1"), b"log1");
+        put(&boot.join("BCD.LOG2"), b"log2");
+        put(&boot.join("bootmgr.efi"), b"not wanted");
+        put(&boot.join(r"BCD.LOG.dir\x"), b"dir, not a file");
+
+        let files = bcd_store_files(&boot);
+        let names: Vec<String> = files
+            .iter()
+            .map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["BCD", "BCD.LOG", "BCD.LOG1", "BCD.LOG2"]);
+        assert!(bcd_store_files(&base.join("nope")).is_empty());
+
+        let staging = base.join("staging");
+        let ctx = offline_ctx(&base.join("root"), &staging);
+        let scratch = bcd_scratch_dir(&ctx).unwrap();
+        let dir = scratch.0.clone();
+        assert!(!dir.starts_with(&staging), "{}", dir.display());
+        let copy = copy_bcd_store(&files, &dir).unwrap();
+        assert_eq!(copy, dir.join("BCD"));
+        assert_eq!(fs::read(&copy).unwrap(), b"regf-hive");
+        assert_eq!(fs::read(dir.join("BCD.LOG2")).unwrap(), b"log2");
+
+        // bcdedit only ever sees the copy.
+        let args = bcdedit_store_args(&copy);
+        assert_eq!(args[0], "/store");
+        assert_eq!(Path::new(&args[1]), copy.as_path());
+        assert_eq!(&args[2..], ["/enum", "all", "/v"]);
+        assert!(!args.iter().any(|a| Path::new(a).starts_with(&boot)));
+
+        drop(scratch);
+        assert!(!dir.exists(), "scratch copy not deleted");
+        assert_eq!(fs::read(boot.join("BCD")).unwrap(), b"regf-hive");
+        assert!(!staging.join("boot").exists(), "hive must never be staged");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Tiny deterministic PRNG for the fuzz-ish test (no extra dependency).
+    struct XorShift(u64);
+    impl XorShift {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    #[test]
+    fn parser_never_panics_on_garbage() {
+        // Pieces of real syntax mixed with multi-byte characters that put key-length byte
+        // offsets inside a character (é, ß, İ, CJK, emoji, BOM, NUL, U+FFFD).
+        const PIECES: &[&str] = &[
+            "Name",
+            "Nam",
+            "Result",
+            "Error code",
+            "error code =",
+            "ERROR CODE",
+            "Root cause found",
+            "Repair action",
+            "Test Performed",
+            "Session details",
+            "System Disk",
+            "Windows directory",
+            "AutoChk Run",
+            "Number of root causes",
+            "Number of repair attempts",
+            "Last successful boot time",
+            "Time taken",
+            ":",
+            "=",
+            " ",
+            "  ",
+            "\n",
+            "\r\n",
+            "\r",
+            "-----",
+            "0x0",
+            "0x490",
+            ".",
+            "é",
+            "É",
+            "ß",
+            "İ",
+            "ı",
+            "漢字",
+            "😀",
+            "\u{feff}",
+            "\0",
+            "\u{fffd}",
+            "Ergebnis: Fehler. Fehlercode = 0x2",
+            "Résultat : Échec. Code d'erreur = 0x2",
+            "Namé",
+            "Nämé: x",
+            "Resultá",
+            "Errör code",
+            "Error codé = 0x1",
+            "結果: 失敗",
+        ];
+        let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
+        for _ in 0..3000 {
+            let mut s = String::new();
+            for _ in 0..rng.below(60) {
+                s.push_str(PIECES[rng.below(PIECES.len())]);
+            }
+            let t = parse_srt_trail(&s);
+            let _ = srt_summary(&t);
+            // Any prefix cut on a char boundary is also fine (truncated logs).
+            let cut = s
+                .char_indices()
+                .map(|(i, _)| i)
+                .nth(rng.below(s.len() + 1))
+                .unwrap_or(s.len());
+            let _ = parse_srt_trail(&s[..cut]);
+
+            // Random bytes through decode_text (UTF-16 / UTF-8 / OEM paths) then the parser.
+            let mut bytes: Vec<u8> = Vec::new();
+            if rng.below(3) == 0 {
+                bytes.extend([0xFF, 0xFE]);
+            }
+            for _ in 0..rng.below(200) {
+                bytes.push(rng.next() as u8);
+            }
+            let _ = parse_srt_trail(&decode_text(&bytes));
+            let _ = chkdsk_verdict(&String::from_utf8_lossy(&bytes), "");
+            let _ = collapse_progress(&s);
+        }
+
+        // Key lengths landing mid-character must not panic.
+        assert_eq!(srt_field("Nam\u{e9}x: 1", "Name"), None);
+        assert_eq!(srt_field("N\u{e4}m\u{e9}: x", "Name"), None);
+        assert_eq!(srt_field("Na\u{e9}", "Name"), None);
+        assert_eq!(srt_field("漢", "Name"), None);
+        assert_eq!(
+            split_result("Échec. Error code = 0x2"),
+            ("Échec".into(), Some("0x2".into()))
+        );
+        assert_eq!(
+            split_result("ÉÉ error CODE: 0x5 ü"),
+            ("ÉÉ".into(), Some("0x5 ü".into()))
+        );
+        assert_eq!(split_result("Errör codé"), ("Errör codé".into(), None));
+        assert_eq!(find_ascii_ci("aé", "error code"), None);
+        assert_eq!(find_ascii_ci("", ""), None);
+
+        // A localized session still parses its ASCII keys; non-ASCII values are kept as-is.
+        let t = parse_srt_trail(
+            "Session details\nWindows directory = E:\\WINDOWS\\Ünïcødé\nTest Performed:\nName: Prüfung 漢字\nResult: Échec. Error code = 0x2\n",
+        );
+        assert_eq!(
+            t.sessions[0].windows_dir.as_deref(),
+            Some(r"E:\WINDOWS\Ünïcødé")
+        );
+        assert_eq!(t.sessions[0].tests[0].name, "Prüfung 漢字");
+        assert_eq!(t.sessions[0].tests[0].result, "Échec");
     }
 }
