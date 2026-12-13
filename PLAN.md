@@ -57,7 +57,7 @@ that the tool:
    plus staging/archive info), seal staging, append SUMMARY.txt, summary.json, manifest.json,
    collector.log as the LAST entries, finish, rename `.partial`, delete staging and scratch, print
    the path(s), open Explorer with the file selected.
-7. Stability test (`src/stress.rs`; live only, not with `--lite`, offline/WinRE or on battery;
+7. Stability test (`src/stress.rs`; live only, not with `--lite` (unless `--stress-minutes` is given), offline/WinRE or on battery;
    `--stress-minutes N`, default 5, 0 = off): only after the archive is finished and synced.
    Phases 45/25/30 %: memory (CPUs-1 threads, ~70 % of the available RAM, moving inversions /
    random XOR / block copy), mixed (integer hash chain + FMA matrix kernel vs single-threaded
@@ -68,7 +68,42 @@ that the tool:
    the next run's "Previous stress tests" collector archives the newest 5 into `stress/` and
    analysis reports them (`hw.stress`, TOP SUSPECTS). `crashlogs stress [--minutes N]` runs
    only the test. Fault injection for testing: `CRASHLOGS_STRESS_INJECT=mem|mixed|core`.
-8. "Press Enter to close".
+8. "Press Enter to close" (console) / the Close button (window).
+
+### User interface
+
+`src/ui/`: every progress report is a `ui::UiEvent` (run started, collectors planned/started/
+done, activity, log line, archive done/failed, stress planned/progress/phase done/done, run
+finished) sent with `ui::emit`; `outln!`/`out!`/`errln!` go through the same layer. Two sinks:
+
+- **Console** (default from a command prompt): prints exactly the text the tool printed
+  before (banner, `[ok] Event logs (1.2s)` lines, DONE box, stress countdown, result box).
+- **Window** (default on double-click): plain Win32 + GDI on its own thread (user32/gdi32/
+  kernel32 only, classic BUTTON controls, no comctl32 v6, per-monitor DPI V2 loaded at run
+  time). Header (this PC / offline Windows on E:, admin yes/no), progress bar weighted by
+  `expected()`, current activity, the collector list with state and time, a log tail; then
+  the "DONE - please send this file" panel (Open folder, Copy path) and the stability test
+  (phase, countdown, total left, Skip test), then the verdict and Close. `ui::state::GuiState`
+  is the pure, unit-tested reducer it paints from.
+
+Mode (`ui::choose_mode`): subcommands and `--console` → console; `--gui` → window; otherwise
+the window only when this process is the only one on its console (`GetConsoleProcessList` = 1,
+i.e. Windows created the console for us: a double-click). The exe stays console-subsystem so
+shells (and the WinRE Command Prompt) wait for it and get its output as before; once the
+window is up the process calls `FreeConsole`, which also closes the console window Windows
+Terminal opens for it as the default terminal (tested: `ShowWindow(SW_HIDE)` does not hide a
+Windows Terminal tab, `FreeConsole` closes it; a brief flash at start remains). Without a
+console, child processes are started with `CREATE_NO_WINDOW`. If the window can't be created
+the run continues in the console.
+
+Closing the window while collecting asks "Stop collecting? The file will be incomplete."; Yes
+cancels the `Ctx` (collectors stop early, queued ones are skipped), the archive is finished
+with what is there, no stability test, exit code 1. Skip test / closing during the test calls
+`stress::request_cancel`: workers stop, the phase ends `CANCELLED`, the file ends with
+`FINISHED <t> RESULT: CANCELLED (skipped by user)` (FAIL if errors were already found).
+Logoff/shutdown with the window up writes `CANCELLED (logoff or shutdown)` like the console
+close handler. `--no-pause` closes the window by itself at the end. Hidden `--gui-demo
+[--gui-screenshot PATH]` plays a scripted fake run (~15 s) and saves PNG captures.
 
 Disk safety: copies into staging have a byte budget (bytes present at once: default
 min(4 GiB, 25% of the free space on the staging volume), `--max-bytes`) and always leave
@@ -81,10 +116,12 @@ complete parts below 3.9 GiB (`<name>-part2.tar.zst`, ...; `--max-part-bytes`); 
 all parts and re-joins files that were split across them.
 
 CLI (clap): `--days N` (default 30), `--out DIR`, `--level N` (default 10), `--lite`,
-`--no-open`, `--no-pause`, `--offline <DRIVE>`, `--stress-minutes N` (default 5, 0 = off),
-subcommands `unpack` and `stress [--minutes N]`.
+`--no-open`, `--no-pause`, `--offline <DRIVE>`, `--stress-minutes N` (default 5, 0 = off;
+`--lite` alone runs no test), `--gui` / `--console`, subcommands `unpack` and
+`stress [--minutes N]`.
 Hidden (testing/tuning): `--jobs N` (4), `--max-bytes SIZE`, `--max-archive-bytes SIZE`,
-`--max-part-bytes SIZE` (sizes like `500M`, `4G`), `--stress-mem-pct P` (70).
+`--max-part-bytes SIZE` (sizes like `500M`, `4G`), `--stress-mem-pct P` (70), `--gui-demo`,
+`--gui-screenshot PATH`.
 
 ### Offline mode (Windows won't boot)
 
@@ -272,6 +309,10 @@ src/collectors/smbios.rs     SMBIOS memory (type 0/1/2/17 parser)
 src/collectors/hwinfo.rs     HWiNFO CSV pickup + summary
 src/sensors.rs               background Sampler (PDH/powrprof loaded at run time, never needed to start)
 src/analysis.rs              checks → SUMMARY.txt / summary.json (pure functions, unit-tested)
+src/stress.rs                stability test after the archive (+ `crashlogs stress`)
+src/ui/mod.rs                UiEvent, console sink, mode selection, cancel requests
+src/ui/state.rs              GuiState reducer (pure, unit-tested)
+src/ui/gui.rs                the Win32/GDI progress window; demo.rs, png.rs (--gui-demo)
 ```
 
 Dependencies: `windows` (Win32_System_EventLog, Win32_Foundation, Win32_Security,

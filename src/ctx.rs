@@ -728,6 +728,13 @@ impl Ctx {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if !crate::ui::has_console() {
+            // Progress window, no console of our own: without this every console tool
+            // would open its own console window.
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         self.log(format!(
             "run {name}: {cmd:?} (timeout {}s)",
             timeout.as_secs()

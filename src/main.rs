@@ -9,7 +9,7 @@
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,7 @@ use crashlogs::model::{
 use crashlogs::runner::{self, CollectorReport};
 use crashlogs::sensors::Sampler;
 use crashlogs::target::{self, Detection, StagingCandidate};
+use crashlogs::ui::{self, UiEvent};
 use crashlogs::{analysis, collectors, stress};
 use crashlogs::{errln, outln};
 
@@ -53,7 +54,37 @@ fn main() -> ExitCode {
         return code;
     }
 
+    // Window or console: see ui::choose_mode. The window replaces the console only once it
+    // is up; if it can't be created the run continues in the console.
+    let procs = ui::console_processes();
+    let mode = ui::choose_mode(cli.console, cli.gui || cli.gui_demo, false, procs);
+    let gui = mode == ui::Mode::Gui && {
+        let opts = ui::GuiOptions {
+            version: VERSION.into(),
+        };
+        match ui::start_gui(opts, procs == 1) {
+            Ok(()) => true,
+            Err(e) => {
+                errln!("note: the progress window could not be opened ({e}); using the console");
+                false
+            }
+        }
+    };
+    if cli.gui_demo {
+        ui::demo::run(ui::gui_hwnd(), cli.gui_screenshot.as_deref());
+        ui::finish(cli.no_pause);
+        return ExitCode::SUCCESS;
+    }
+
     let (code, det) = collect(&cli);
+    ui::emit(UiEvent::RunFinished {
+        ok: code == ExitCode::SUCCESS,
+    });
+    if gui {
+        // --no-pause: close the window by itself; otherwise wait for the Close button.
+        ui::finish(cli.no_pause);
+        return code;
+    }
     if !cli.no_pause {
         if det.as_ref().is_some_and(|d| d.winpe) {
             outln!("\nWrite the path above down, then press Enter to close...");
@@ -127,7 +158,13 @@ fn collect(cli: &Cli) -> (ExitCode, Option<Detection>) {
 
     let det = target::detect(cli.offline.as_deref());
     let elevated = ctx::is_elevated();
+    let hostname = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into());
     banner(&det, elevated, cli.days);
+    ui::emit(UiEvent::RunStarted {
+        mode: mode_label(&det, &hostname),
+        admin: elevated,
+        days: cli.days,
+    });
 
     if elevated {
         // Backup only (read anything). SeRestorePrivilege (write anything) is not needed.
@@ -138,6 +175,7 @@ fn collect(cli: &Cli) -> (ExitCode, Option<Detection>) {
         Ok(o) => o,
         Err(e) => {
             errln!("ERROR: {e:#}");
+            ui::emit(UiEvent::ArchiveFailed(format!("{e:#}")));
             return (ExitCode::FAILURE, Some(det));
         }
     };
@@ -150,6 +188,9 @@ fn collect(cli: &Cli) -> (ExitCode, Option<Detection>) {
         Ok(s) => s,
         Err(e) => {
             errln!("ERROR: cannot create a staging directory: {e:#}");
+            ui::emit(UiEvent::ArchiveFailed(format!(
+                "cannot create a staging directory: {e:#}"
+            )));
             return (ExitCode::FAILURE, Some(det));
         }
     };
@@ -157,7 +198,6 @@ fn collect(cli: &Cli) -> (ExitCode, Option<Detection>) {
         outln!("\n !!! WARNING: {w}\n");
     }
 
-    let hostname = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into());
     let flags = cli.flags();
     let ctx = match Ctx::new(Settings {
         target: det.target.clone(),
@@ -175,10 +215,18 @@ fn collect(cli: &Cli) -> (ExitCode, Option<Detection>) {
         Ok(c) => c,
         Err(e) => {
             errln!("ERROR: {e:#}");
+            ui::emit(UiEvent::ArchiveFailed(format!("{e:#}")));
             return (ExitCode::FAILURE, Some(det));
         }
     };
     let _scratch = ScratchGuard(ctx.clone());
+    // "Stop collecting" in the window: collectors stop early, nothing new starts, and the
+    // archive is finished with what is there.
+    let cancel_ctx = ctx.clone();
+    ui::set_cancel_hook(move || cancel_ctx.cancel());
+    if ui::collect_cancelled() {
+        ctx.cancel();
+    }
     // Where earlier runs left their files (previous stability tests).
     let mut out_dirs = vec![out.dir.clone()];
     out_dirs.extend(target::output_candidates(&det).into_iter().map(|(d, _)| d));
@@ -302,6 +350,7 @@ fn collect(cli: &Cli) -> (ExitCode, Option<Detection>) {
     };
 
     // Analyse (its inputs are still in staging).
+    ui::emit(UiEvent::Activity("Analysing what was collected...".into()));
     let snapshot = manifest.clone();
     let analysis_entry = runner::run_isolated(&ctx, "analysis", ANALYSIS_BUDGET, move |c| {
         analysis::run(c, &snapshot).map(|_| CollectorReport::default())
@@ -319,6 +368,11 @@ fn collect(cli: &Cli) -> (ExitCode, Option<Detection>) {
             DETACH_GRACE.as_secs(),
             detached.pending().join(", ")
         );
+        ui::emit(UiEvent::Activity(format!(
+            "Waiting up to {}s for: {}",
+            DETACH_GRACE.as_secs(),
+            detached.pending().join(", ")
+        )));
     }
     detached.settle(&ctx, DETACH_GRACE, &mut manifest.collectors, &mut on_done);
 
@@ -344,11 +398,16 @@ fn collect(cli: &Cli) -> (ExitCode, Option<Detection>) {
     let Some(writer) = writer else {
         errln!("\nERROR: no writable location for the archive.");
         errln!("The collected files were kept in:\n  {}", staging.display());
+        ui::emit(UiEvent::ArchiveFailed(format!(
+            "No writable location for the archive. The collected files were kept in {}",
+            staging.display()
+        )));
         return (ExitCode::FAILURE, Some(det));
     };
 
     // Leftovers nobody claimed, then everything the manifest needs to know.
     outln!("\nFinishing the archive (zstd level {})...", cli.level);
+    ui::emit(UiEvent::Activity("Finishing the archive...".into()));
     writer.sweep(&FINAL_ENTRIES);
     let st = writer.sync();
     for (rel, note) in st.notes.iter().chain(st.skipped.iter()) {
@@ -457,7 +516,13 @@ fn collect(cli: &Cli) -> (ExitCode, Option<Detection>) {
             }
             final_message(&info.parts, info.bytes, t0.elapsed(), None);
             if !cli.no_open && !det.target.is_offline() && !det.winpe {
-                open_explorer(&info.path);
+                ui::open_explorer(&info.path);
+            }
+            ui::set_cancel_hook(|| {});
+            if ui::collect_cancelled() {
+                // Stopped by the person: incomplete archive, no stability test.
+                ui::emit(UiEvent::StressSkipped("collection was stopped".into()));
+                return (ExitCode::FAILURE, Some(det));
             }
             // The archive is complete and synced (finish() fsyncs every part): only now
             // the optional stability test that may crash the PC.
@@ -482,7 +547,13 @@ fn collect(cli: &Cli) -> (ExitCode, Option<Detection>) {
                         ),
                     );
                 }
-                None => errln!("The fallback archive could not be written either."),
+                None => {
+                    errln!("The fallback archive could not be written either.");
+                    ui::emit(UiEvent::ArchiveFailed(format!(
+                        "Writing the archive failed: {}",
+                        fail.error
+                    )));
+                }
             }
             errln!(
                 "The collected files that were not archived yet are kept in:\n  {}",
@@ -504,6 +575,7 @@ fn start_sensors(ctx: &Ctx) -> Result<(Sampler, Instant), String> {
     match res {
         Ok(s) => {
             sctx.log(format!("started, every {}s", SENSOR_INTERVAL.as_secs()));
+            ui::emit(UiEvent::CollectorStarted(model::SENSORS_SCOPE.into()));
             Ok((s, Instant::now()))
         }
         Err(e) => {
@@ -571,11 +643,18 @@ fn stop_sensors(
         e.status = Status::Warn;
     }
     let secs = e.duration_ms as f64 / 1000.0;
-    match e.status {
-        Status::Ok => outln!("[ok] {name} ({secs:.1}s)"),
-        Status::Warn => outln!("[warn] {name} ({secs:.1}s): {}", e.warnings[0]),
-        _ => outln!("[fail] {name}: {}", e.error.as_deref().unwrap_or("")),
-    }
+    let (line, note) = match e.status {
+        Status::Ok => (format!("[ok] {name} ({secs:.1}s)"), None),
+        Status::Warn => (
+            format!("[warn] {name} ({secs:.1}s): {}", e.warnings[0]),
+            Some(e.warnings[0].clone()),
+        ),
+        _ => (
+            format!("[fail] {name}: {}", e.error.as_deref().unwrap_or("")),
+            e.error.clone(),
+        ),
+    };
+    runner::report_done(name, e.status, secs, note, line);
     sctx.log(format!(
         "{:?}; error={:?}; warnings={:?}; notes={:?}",
         e.status, e.error, e.warnings, e.notes
@@ -757,36 +836,26 @@ fn write_fallback_summary(ctx: &Ctx, manifest: &Manifest, analysis: &CollectorEn
     }
 }
 
+/// The DONE box (console) / the "please send this file" panel (window).
 fn final_message(parts: &[PathBuf], bytes: u64, elapsed: Duration, warning: Option<&str>) {
-    let line = "#".repeat(72);
-    outln!("\n{line}\n#");
-    if parts.len() > 1 {
-        outln!("#   DONE. Please send ALL {} of these files:", parts.len());
-        outln!("#   (the archive was split into parts because the drive can't hold big files)");
-    } else {
-        outln!("#   DONE. Please send this file:");
-    }
-    if let Some(w) = warning {
-        outln!("#   {w}");
-    }
-    outln!("#");
-    for p in parts {
-        outln!("#   {}", p.display());
-    }
-    outln!("#");
-    outln!(
-        "#   ({:.1} MB, took {:.0}s)",
-        bytes as f64 / 1_048_576.0,
-        elapsed.as_secs_f64()
-    );
-    outln!("#\n{line}");
+    ui::emit(UiEvent::ArchiveDone {
+        files: parts.to_vec(),
+        bytes,
+        secs: elapsed.as_secs_f64(),
+        warning: warning.map(String::from),
+    });
 }
 
-/// Open Explorer with the archive selected. Best effort.
-fn open_explorer(path: &Path) {
-    use std::os::windows::process::CommandExt;
-    let explorer = target::host_windows_dir().join("explorer.exe");
-    let _ = Command::new(explorer)
-        .raw_arg(format!("/select,\"{}\"", path.display()))
-        .spawn();
+/// "This PC (MYPC)" / "Offline Windows on E: (Windows Recovery)" for the window's header.
+fn mode_label(det: &Detection, host: &str) -> String {
+    match &det.target {
+        target::Target::Live => format!("This PC ({host})"),
+        target::Target::Offline { .. } => format!(
+            "Offline Windows on {}{}",
+            det.target
+                .drive_letter()
+                .map_or_else(|| "another drive".to_string(), |d| format!("{d}:")),
+            if det.winpe { " (Windows Recovery)" } else { "" }
+        ),
+    }
 }

@@ -47,6 +47,7 @@ windows = { version = "0.101.0", features = [
     "Win32_System_StationsAndDesktops",
     "Win32_System_Threading",
     "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 windows-registry = "0.101.0"
 zstd = { version = "0.14.5", features = ["zstdmt"] }

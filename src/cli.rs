@@ -34,15 +34,28 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub no_pause: bool,
     /// Minutes of the CPU/memory stability test that runs after the archive is saved
-    /// (0 = no test). Not run with --lite, offline/WinRE or on battery.
-    #[arg(long, value_name = "N", default_value_t = 5, value_parser = clap::value_parser!(u32).range(0..=120))]
-    pub stress_minutes: u32,
+    /// (default 5, 0 = no test). Not run offline/WinRE or on battery, nor with --lite unless
+    /// given explicitly.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(0..=120))]
+    pub stress_minutes: Option<u32>,
     /// (hidden) Stability test: memory to test, in percent of the available RAM.
     #[arg(long, hide = true, global = true, value_name = "P", default_value_t = 70, value_parser = clap::value_parser!(u32).range(1..=90))]
     pub stress_mem_pct: u32,
     /// Collect from an offline Windows on this drive (e.g. E:), as in WinRE.
     #[arg(long, value_name = "DRIVE")]
     pub offline: Option<String>,
+    /// Show progress in a window (the default when started by double-click).
+    #[arg(long, conflicts_with = "console")]
+    pub gui: bool,
+    /// Show progress in the console (the default when started from a command prompt).
+    #[arg(long)]
+    pub console: bool,
+    /// (hidden) Play a scripted fake run in the window (collects nothing), to check the layout.
+    #[arg(long, hide = true)]
+    pub gui_demo: bool,
+    /// (hidden) With --gui-demo: save window captures as <PATH>-1.png, <PATH>-2.png, ...
+    #[arg(long, hide = true, value_name = "PATH", requires = "gui_demo")]
+    pub gui_screenshot: Option<PathBuf>,
     /// (hidden) How many collectors may run at once.
     #[arg(long, hide = true, default_value_t = 4, value_parser = clap::value_parser!(u32).range(1..=64))]
     pub jobs: u32,
@@ -59,7 +72,20 @@ pub struct Cli {
     pub max_part_bytes: Option<u64>,
 }
 
+/// Default length of the stability test after the archive.
+pub const DEFAULT_STRESS_MINUTES: u32 = 5;
+
 impl Cli {
+    /// Minutes of the stability test after the archive (0 = none): `--stress-minutes`, else
+    /// 5, but 0 with `--lite` (a quick test run) unless `--stress-minutes` was given.
+    pub fn stress_minutes(&self) -> u32 {
+        match self.stress_minutes {
+            Some(m) => m,
+            None if self.lite => 0,
+            None => DEFAULT_STRESS_MINUTES,
+        }
+    }
+
     /// What gets collected: everything, unless `--lite`.
     pub fn flags(&self) -> crate::ctx::Flags {
         crate::ctx::Flags {
@@ -181,9 +207,14 @@ mod tests {
     #[test]
     fn stress_flags() {
         let c = Cli::try_parse_from(["crashlogs"]).unwrap();
-        assert_eq!((c.stress_minutes, c.stress_mem_pct), (5, 70));
+        assert_eq!((c.stress_minutes(), c.stress_mem_pct), (5, 70));
         let c = Cli::try_parse_from(["crashlogs", "--stress-minutes", "0"]).unwrap();
-        assert_eq!(c.stress_minutes, 0);
+        assert_eq!(c.stress_minutes(), 0);
+        // --lite: no test unless asked for explicitly.
+        let c = Cli::try_parse_from(["crashlogs", "--lite"]).unwrap();
+        assert_eq!(c.stress_minutes(), 0);
+        let c = Cli::try_parse_from(["crashlogs", "--lite", "--stress-minutes", "1"]).unwrap();
+        assert_eq!(c.stress_minutes(), 1);
         assert!(Cli::try_parse_from(["crashlogs", "--stress-minutes", "121"]).is_err());
         let c = Cli::try_parse_from([
             "crashlogs",
@@ -201,6 +232,20 @@ mod tests {
         let c = Cli::try_parse_from(["crashlogs", "stress"]).unwrap();
         assert_eq!(c.command, Some(Cmd::Stress { minutes: 5 }));
         assert!(Cli::try_parse_from(["crashlogs", "stress", "--minutes", "0"]).is_err());
+    }
+
+    #[test]
+    fn ui_flags() {
+        let c = Cli::try_parse_from(["crashlogs"]).unwrap();
+        assert!(!(c.gui || c.console || c.gui_demo) && c.gui_screenshot.is_none());
+        let c = Cli::try_parse_from(["crashlogs", "--gui", "--no-pause"]).unwrap();
+        assert!(c.gui && !c.console && c.no_pause);
+        let c = Cli::try_parse_from(["crashlogs", "--console"]).unwrap();
+        assert!(c.console);
+        assert!(Cli::try_parse_from(["crashlogs", "--gui", "--console"]).is_err());
+        let c = Cli::try_parse_from(["crashlogs", "--gui-demo", "--gui-screenshot", "x"]).unwrap();
+        assert!(c.gui_demo && c.gui_screenshot.is_some());
+        assert!(Cli::try_parse_from(["crashlogs", "--gui-screenshot", "x"]).is_err());
     }
 
     #[test]
