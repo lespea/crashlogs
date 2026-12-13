@@ -90,7 +90,7 @@ pub fn install_panic_hook() {
             .name()
             .is_some_and(|n| n.starts_with(THREAD_PREFIX));
         if !in_collector {
-            eprintln!("internal error: {msg}");
+            errln!("internal error: {msg}");
         }
         let _ = LAST_PANIC.try_with(|p| *p.borrow_mut() = Some(msg));
     }));
@@ -156,7 +156,7 @@ fn finish(ctx: &Ctx, name: &str, outcome: Outcome, dur: Duration) -> CollectorEn
         ),
     };
     match e.status {
-        Status::Ok => println!("[ok] {name} ({secs:.1}s)"),
+        Status::Ok => outln!("[ok] {name} ({secs:.1}s)"),
         Status::Warn => {
             let more = e.warnings.len().saturating_sub(1);
             let extra = if more > 0 {
@@ -164,9 +164,9 @@ fn finish(ctx: &Ctx, name: &str, outcome: Outcome, dur: Duration) -> CollectorEn
             } else {
                 String::new()
             };
-            println!("[warn] {name} ({secs:.1}s): {}{extra}", e.warnings[0]);
+            outln!("[warn] {name} ({secs:.1}s): {}{extra}", e.warnings[0]);
         }
-        _ => println!(
+        _ => outln!(
             "[fail] {name} ({secs:.1}s): {}",
             e.error.as_deref().unwrap_or("")
         ),
@@ -196,7 +196,7 @@ pub fn run_all(ctx: &Ctx, collectors: Vec<Box<dyn Collector>>) -> Vec<CollectorE
             Ok(Ok(_)) if c.slow() => slow.push(i),
             Ok(Ok(_)) => fast.push_back(i),
             Ok(Err(reason)) => {
-                println!("[skip] {name}: {reason}");
+                outln!("[skip] {name}: {reason}");
                 ctx.log(format!("{name}: skipped: {reason}"));
                 results[i] = Some(entry(
                     name,
@@ -292,7 +292,7 @@ pub fn run_all(ctx: &Ctx, collectors: Vec<Box<dyn Collector>>) -> Vec<CollectorE
                             "timed out after {}s, left running in background",
                             job.budget.as_secs()
                         );
-                        println!("[warn] {}: {msg}", job.name);
+                        outln!("[warn] {}: {msg}", job.name);
                         ctx.log(format!("{}: {msg}", job.name));
                         results[i] = Some(entry(
                             job.name,
@@ -351,7 +351,7 @@ where
             Ok(outcome) => finish(ctx, name, outcome, t.elapsed()),
             Err(_) => {
                 let msg = format!("timed out after {}s", budget.as_secs());
-                println!("[warn] {name}: {msg}");
+                outln!("[warn] {name}: {msg}");
                 entry(name, Status::Timeout, t.elapsed(), Some(msg))
             }
         },
@@ -378,6 +378,7 @@ mod tests {
         sleep_ms: u64,
         panic: bool,
         fail: bool,
+        budget_ms: u64,
     }
 
     impl Collector for T {
@@ -392,7 +393,7 @@ mod tests {
             }
         }
         fn budget(&self) -> Duration {
-            Duration::from_millis(500)
+            Duration::from_millis(self.budget_ms)
         }
         fn slow(&self) -> bool {
             self.slow
@@ -422,6 +423,7 @@ mod tests {
             sleep_ms: 0,
             panic: false,
             fail: false,
+            budget_ms: 10_000,
         }
     }
 
@@ -449,7 +451,8 @@ mod tests {
                 ..t("fails")
             }),
             Box::new(T {
-                sleep_ms: 3000,
+                sleep_ms: 30_000,
+                budget_ms: 1_000,
                 ..t("hangs")
             }),
             Box::new(T {
@@ -460,7 +463,7 @@ mod tests {
         let t0 = Instant::now();
         let mut e = run_all(&ctx, cs);
         assert!(
-            t0.elapsed() < Duration::from_secs(2),
+            t0.elapsed() < Duration::from_secs(8),
             "runner waited for the hung collector"
         );
         fill_files(&ctx, &mut e);

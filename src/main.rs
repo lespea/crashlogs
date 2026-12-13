@@ -17,6 +17,7 @@ use crashlogs::model::{
 use crashlogs::runner::{self, CollectorReport};
 use crashlogs::target::{self, Detection};
 use crashlogs::{analysis, archive, collectors};
+use crashlogs::{errln, outln};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const ANALYSIS_BUDGET: Duration = Duration::from_secs(180);
@@ -28,11 +29,11 @@ fn main() -> ExitCode {
     if let Some(Cmd::Unpack { file, dir }) = &cli.command {
         return match archive::unpack(file, dir.as_deref()) {
             Ok(d) => {
-                println!("Extracted to {}", d.display());
+                outln!("Extracted to {}", d.display());
                 ExitCode::SUCCESS
             }
             Err(e) => {
-                eprintln!("unpack failed: {e:#}");
+                errln!("unpack failed: {e:#}");
                 ExitCode::FAILURE
             }
         };
@@ -41,9 +42,9 @@ fn main() -> ExitCode {
     let (code, det) = collect(&cli);
     if !cli.no_pause {
         if det.as_ref().is_some_and(|d| d.winpe) {
-            println!("\nWrite the path above down, then press Enter to close...");
+            outln!("\nWrite the path above down, then press Enter to close...");
         } else {
-            println!("\nPress Enter to close...");
+            outln!("\nPress Enter to close...");
         }
         let _ = io::stdout().flush();
         let mut line = String::new();
@@ -71,20 +72,20 @@ fn collect(cli: &Cli) -> (ExitCode, Option<Detection>) {
     let out = match target::choose_output_dir(cli.out.as_deref(), &det) {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("ERROR: {e:#}");
+            errln!("ERROR: {e:#}");
             return (ExitCode::FAILURE, Some(det));
         }
     };
     for w in &out.warnings {
-        println!("WARNING: {w}");
+        outln!("WARNING: {w}");
     }
-    println!(" Output:  {}  ({})", out.dir.display(), out.reason);
-    println!();
+    outln!(" Output:  {}  ({})", out.dir.display(), out.reason);
+    outln!();
 
     let staging = match create_staging(&det, &out.dir, &stamp) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("ERROR: cannot create a staging directory: {e:#}");
+            errln!("ERROR: cannot create a staging directory: {e:#}");
             return (ExitCode::FAILURE, Some(det));
         }
     };
@@ -110,7 +111,7 @@ fn collect(cli: &Cli) -> (ExitCode, Option<Detection>) {
     }) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("ERROR: {e:#}");
+            errln!("ERROR: {e:#}");
             return (ExitCode::FAILURE, Some(det));
         }
     };
@@ -175,7 +176,7 @@ fn collect(cli: &Cli) -> (ExitCode, Option<Detection>) {
     manifest.finished = Timestamp::now().to_string();
     manifest.duration_ms = t0.elapsed().as_millis() as u64;
     if let Err(e) = ctx.write_json(MANIFEST_JSON, &manifest) {
-        eprintln!("WARNING: could not write manifest.json: {e:#}");
+        errln!("WARNING: could not write manifest.json: {e:#}");
     }
     ctx.log("archiving");
     ctx.close_log();
@@ -194,17 +195,17 @@ fn collect(cli: &Cli) -> (ExitCode, Option<Detection>) {
         }
     };
     let dest = out.dir.join(archive::archive_file_name(&host_part, &stamp));
-    println!("\nCompressing (zstd level {})...", cli.level);
+    outln!("\nCompressing (zstd level {})...", cli.level);
     match archive::create(&staging, &dest, cli.level) {
         Ok(info) => {
             if let Err(e) = fs::remove_dir_all(&staging) {
-                println!(
+                outln!(
                     "note: could not delete staging dir {}: {e}",
                     staging.display()
                 );
             }
             for (f, e) in &info.skipped {
-                println!("note: not archived: {f}: {e}");
+                outln!("note: not archived: {f}: {e}");
             }
             final_message(&info.path, info.bytes, t0.elapsed());
             if !cli.no_open && !det.target.is_offline() && !det.winpe {
@@ -213,8 +214,8 @@ fn collect(cli: &Cli) -> (ExitCode, Option<Detection>) {
             (ExitCode::SUCCESS, Some(det))
         }
         Err(e) => {
-            eprintln!("\nERROR: creating the archive failed: {e:#}");
-            eprintln!("The collected files were kept in:\n  {}", staging.display());
+            errln!("\nERROR: creating the archive failed: {e:#}");
+            errln!("The collected files were kept in:\n  {}", staging.display());
             (ExitCode::FAILURE, Some(det))
         }
     }
@@ -222,26 +223,26 @@ fn collect(cli: &Cli) -> (ExitCode, Option<Detection>) {
 
 fn banner(det: &Detection, elevated: bool, days: u32) {
     let line = "=".repeat(72);
-    println!("{line}");
-    println!(" crashlogs {VERSION} - Windows crash evidence collector");
-    println!("{line}");
-    println!(" Mode:    {}", det.target.describe());
-    println!(" Reason:  {}", det.reason);
+    outln!("{line}");
+    outln!(" crashlogs {VERSION} - Windows crash evidence collector");
+    outln!("{line}");
+    outln!(" Mode:    {}", det.target.describe());
+    outln!(" Reason:  {}", det.reason);
     if !det.other_candidates.is_empty() {
         let others: Vec<String> = det
             .other_candidates
             .iter()
             .map(|p| p.display().to_string())
             .collect();
-        println!(
+        outln!(
             " Other Windows installs found (not used): {}",
             others.join(", ")
         );
     }
     if let Some(e) = &det.error {
-        println!("\n !!! {e}\n");
+        outln!("\n !!! {e}\n");
     }
-    println!(
+    outln!(
         " Admin:   {}",
         if elevated {
             "yes"
@@ -249,7 +250,7 @@ fn banner(det: &Detection, elevated: bool, days: u32) {
             "NO - some data will be missing"
         }
     );
-    println!(" Window:  last {days} days");
+    outln!(" Window:  last {days} days");
 }
 
 /// Staging dir: `%TEMP%\crashlogs-<ts>` live. Offline/WinPE it goes next to the output
@@ -333,23 +334,23 @@ fn write_fallback_summary(ctx: &Ctx, manifest: &Manifest, analysis: &CollectorEn
         ));
     }
     if let Err(e) = ctx.scoped("analysis").write_text(model::SUMMARY_TXT, &s) {
-        eprintln!("WARNING: could not write SUMMARY.txt: {e:#}");
+        errln!("WARNING: could not write SUMMARY.txt: {e:#}");
     }
 }
 
 fn final_message(path: &Path, bytes: u64, elapsed: Duration) {
     let line = "#".repeat(72);
-    println!("\n{line}\n#");
-    println!("#   DONE. Please send this file:");
-    println!("#");
-    println!("#   {}", path.display());
-    println!("#");
-    println!(
+    outln!("\n{line}\n#");
+    outln!("#   DONE. Please send this file:");
+    outln!("#");
+    outln!("#   {}", path.display());
+    outln!("#");
+    outln!(
         "#   ({:.1} MB, took {:.0}s)",
         bytes as f64 / 1_048_576.0,
         elapsed.as_secs_f64()
     );
-    println!("#\n{line}");
+    outln!("#\n{line}");
 }
 
 /// Open Explorer with the archive selected. Best effort.
