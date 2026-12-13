@@ -4,21 +4,31 @@
 //! - **"Event logs (raw)"**: live → `EvtExportLog` of every channel in [`EXPORT_CHANNELS`]
 //!   limited with `ctx.since.xpath()` (Security only with `--include-security`; missing channels
 //!   are a note, access denied a warning); offline → verbatim copy of the channel's `.evtx`
-//!   from `<target>\Windows\System32\winevt\Logs`.
+//!   from `<target>\Windows\System32\winevt\Logs` (files over [`MAX_RAW_EVTX_BYTES`] are
+//!   skipped with a warning; the key events are still read from the original).
 //! - **"Key events"**: live → `EvtQuery` (time window + key EventIDs) / `EvtRender` /
 //!   `EvtFormatMessage`, filtered with `model::is_key_event`; offline → the `evtx` crate on the
-//!   target's `.evtx` files (no message text). Both write `key_events.jsonl` and
-//!   `key_events.txt`, sorted by time, at most [`MAX_PER_KEY`] newest events per
-//!   (provider, event id).
+//!   target's `.evtx` files (no message text), on a thread with a [`PARSER_STACK_BYTES`]
+//!   stack. Both write `key_events.jsonl` and `key_events.txt`, sorted by time, at most
+//!   [`MAX_PER_KEY`] newest events per (provider, event id).
 //!
-//! Every `EVT_HANDLE` lives in an [`EvtHandle`] (closed on drop). Nothing here panics on bad
-//! input: unparsable records are counted and skipped.
+//! Robustness:
+//! - Every `EVT_HANDLE` lives in an [`EvtHandle`] (closed on drop).
+//! - Nothing here panics on bad input: unparsable records are counted and skipped, and the
+//!   per-event work (render / XML parse / convert) runs under `catch_unwind` ([`Isolation`]),
+//!   so even a bug triggered by one odd event only skips that event.
+//! - String cutting is char-boundary safe ([`char_prefix`], [`floor_char_boundary`]).
+//! - Both collectors stop at a soft deadline [`SOFT_DEADLINE_MARGIN`] before their budget
+//!   ([`Stopper`]) and still write what they have, noted as [`PARTIAL_NOTE`].
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
@@ -74,6 +84,25 @@ const MAX_DATA_VALUE_CHARS: usize = 8192;
 /// Message / data summary length in key_events.txt.
 const TIMELINE_TEXT_CHARS: usize = 200;
 
+/// The collectors stop this long before their runner budget, so that what they gathered is
+/// still written before the runner gives up on them (a timed-out collector writes nothing).
+pub const SOFT_DEADLINE_MARGIN: Duration = Duration::from_secs(20);
+
+/// Note added when a collector stopped at its soft deadline (its output is incomplete).
+pub const PARTIAL_NOTE: &str = "partial: stopped at soft deadline";
+
+/// Offline raw `.evtx` copies larger than this are skipped (not truncated: a cut .evtx is
+/// often unreadable, and a circular log's newest records can be anywhere in the file).
+pub const MAX_RAW_EVTX_BYTES: u64 = 1024 * MB;
+
+/// Stack of the offline parser thread. A corrupt .evtx could make the `evtx` crate recurse
+/// deeply; a stack overflow cannot be caught and would kill the whole process. Only reserved
+/// address space: pages are committed as they are used.
+pub const PARSER_STACK_BYTES: usize = 256 * 1024 * 1024;
+
+/// Longest XML entity we decode (`&#x10FFFF;` is 10 bytes).
+const MAX_ENTITY_BYTES: usize = 12;
+
 pub fn collectors() -> Vec<Box<dyn Collector>> {
     vec![Box::new(RawEventLogs), Box::new(KeyEvents)]
 }
@@ -99,6 +128,139 @@ fn key_event_channels() -> Vec<&'static str> {
 }
 
 // =============================================================================================
+// Stopping early, panic isolation, big-stack thread
+// =============================================================================================
+
+/// When a collector should stop early: `budget - SOFT_DEADLINE_MARGIN` from now (at least
+/// half the budget for tiny budgets). `None` if that is not representable.
+fn soft_deadline(budget: Duration) -> Option<Instant> {
+    let lead = budget.saturating_sub(SOFT_DEADLINE_MARGIN).max(budget / 2);
+    Instant::now().checked_add(lead)
+}
+
+/// Tells long loops to stop: the run is being cancelled, or the soft deadline passed (that
+/// is remembered, see [`Stopper::deadline_hit`]). `Sync`, so it can be shared with the parser
+/// thread.
+pub(crate) struct Stopper {
+    ctx: Option<Ctx>,
+    deadline: Option<Instant>,
+    deadline_hit: AtomicBool,
+}
+
+impl Stopper {
+    fn new(ctx: &Ctx, deadline: Option<Instant>) -> Stopper {
+        Stopper {
+            ctx: Some(ctx.clone()),
+            deadline,
+            deadline_hit: AtomicBool::new(false),
+        }
+    }
+
+    /// Never stops.
+    #[cfg(test)]
+    pub(crate) fn never() -> Stopper {
+        Stopper {
+            ctx: None,
+            deadline: None,
+            deadline_hit: AtomicBool::new(false),
+        }
+    }
+
+    fn should_stop(&self) -> bool {
+        if self.ctx.as_ref().is_some_and(Ctx::is_cancelled) {
+            return true;
+        }
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            self.deadline_hit.store(true, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
+    /// True once `should_stop` returned true because of the deadline.
+    fn deadline_hit(&self) -> bool {
+        self.deadline_hit.load(Ordering::Relaxed)
+    }
+
+    /// Warn that the rest of the work (`rest`, e.g. "3 channels not exported") was skipped.
+    fn report(&self, r: &mut CollectorReport, rest: &str) {
+        if self.deadline_hit() {
+            r.warn(format!("soft deadline reached: {rest}"));
+        } else {
+            r.warn(format!("run is shutting down: {rest}"));
+        }
+    }
+}
+
+/// Runs per-event work under `catch_unwind`: a panic skips that one item and is counted.
+#[derive(Debug, Default)]
+pub(crate) struct Isolation {
+    /// Items whose processing panicked.
+    pub panics: u64,
+    /// Message of the first panic.
+    pub first: Option<String>,
+}
+
+impl Isolation {
+    /// `f()`, or `None` if it panicked.
+    fn run<T>(&mut self, f: impl FnOnce() -> T) -> Option<T> {
+        match panic::catch_unwind(AssertUnwindSafe(f)) {
+            Ok(v) => Some(v),
+            Err(payload) => {
+                self.panics += 1;
+                if self.first.is_none() {
+                    self.first = Some(panic_text(payload.as_ref()));
+                }
+                None
+            }
+        }
+    }
+
+    /// Note (and log) how many items were skipped because their processing panicked.
+    fn report(&self, ctx: &Ctx, r: &mut CollectorReport, what: &str) {
+        if self.panics == 0 {
+            return;
+        }
+        let first = self.first.as_deref().unwrap_or("?");
+        ctx.log(format!(
+            "{} {what} skipped: processing panicked (first: {first})",
+            self.panics
+        ));
+        r.note(format!(
+            "{} bad {what} skipped (processing failed internally; first error: {})",
+            self.panics,
+            shorten(first, 160)
+        ));
+    }
+}
+
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "panic".into())
+}
+
+/// Run `f` on a scoped thread with a [`PARSER_STACK_BYTES`] stack. `None` if the thread could
+/// not be started (the caller then runs `f`'s work inline). A panic in `f` is re-raised here.
+fn with_big_stack<T: Send>(f: impl FnOnce() -> T + Send) -> Option<T> {
+    let joined = thread::scope(|s| {
+        // "collector:" prefix: the runner's panic hook treats it as a collector thread.
+        thread::Builder::new()
+            .name("collector:Key events (evtx parser)".into())
+            .stack_size(PARSER_STACK_BYTES)
+            .spawn_scoped(s, f)
+            .ok()
+            .map(|h| h.join())
+    })?;
+    match joined {
+        Ok(v) => Some(v),
+        Err(payload) => panic::resume_unwind(payload),
+    }
+}
+
+// =============================================================================================
 // Collector 1: raw .evtx
 // =============================================================================================
 
@@ -118,30 +280,48 @@ impl Collector for RawEventLogs {
     }
 
     fn run(&self, ctx: &Ctx) -> Result<CollectorReport> {
-        let mut r = CollectorReport::default();
-        if ctx.target.is_offline() {
-            copy_raw_offline(ctx, &mut r);
-        } else {
-            export_raw_live(ctx, &mut r);
-        }
-        if !ctx.flags.include_security {
-            r.note("Security log not collected (use --include-security)");
-        }
-        Ok(r)
+        Ok(run_raw(
+            ctx,
+            &Stopper::new(ctx, soft_deadline(self.budget())),
+        ))
     }
 }
 
+/// The raw collector with an injectable stop condition.
+fn run_raw(ctx: &Ctx, stop: &Stopper) -> CollectorReport {
+    let mut r = CollectorReport::default();
+    if ctx.target.is_offline() {
+        copy_raw_offline(ctx, &mut r, stop);
+    } else {
+        export_raw_live(ctx, &mut r, stop);
+    }
+    if !ctx.flags.include_security {
+        r.note("Security log not collected (use --include-security)");
+    }
+    if stop.deadline_hit() {
+        r.note(PARTIAL_NOTE);
+    }
+    r
+}
+
 /// Live: `EvtExportLog` each channel into `events/raw/`.
-fn export_raw_live(ctx: &Ctx, r: &mut CollectorReport) {
+fn export_raw_live(ctx: &Ctx, r: &mut CollectorReport, stop: &Stopper) {
     let query = ctx.since.xpath();
     let channels = raw_channels(ctx);
     let mut exported = 0usize;
     let mut bytes = 0u64;
     let mut missing = Vec::new();
     let mut denied = Vec::new();
-    for ch in &channels {
-        if ctx.is_cancelled() {
-            r.warn("run is shutting down: remaining channels not exported");
+    for (i, ch) in channels.iter().enumerate() {
+        if stop.should_stop() {
+            stop.report(
+                r,
+                &format!(
+                    "{} not exported: {}",
+                    plural(channels.len() - i, "channel"),
+                    channels[i..].join(", ")
+                ),
+            );
             break;
         }
         let rel = format!("{EVENTS_RAW_DIR}/{}", evtx_file_name(ch));
@@ -197,7 +377,13 @@ fn export_raw_live(ctx: &Ctx, r: &mut CollectorReport) {
 }
 
 /// Offline: copy `<windows>\System32\winevt\Logs\<channel>.evtx` into `events/raw/`.
-fn copy_raw_offline(ctx: &Ctx, r: &mut CollectorReport) {
+///
+/// Files over [`MAX_RAW_EVTX_BYTES`] are skipped rather than cut: an .evtx is a circular
+/// buffer of 64 KiB chunks behind a file header, so a tail copy loses the header (unreadable
+/// for normal tools) and a head copy keeps an arbitrary part of the ring, not the newest
+/// events. The key-events collector parses the original in place, so the important events
+/// of a skipped log are still collected.
+fn copy_raw_offline(ctx: &Ctx, r: &mut CollectorReport, stop: &Stopper) {
     let dir = offline_logs_dir(ctx);
     if let Err(e) = fs::metadata(&dir) {
         r.warn(format!(
@@ -212,9 +398,17 @@ fn copy_raw_offline(ctx: &Ctx, r: &mut CollectorReport) {
     let mut bytes = 0u64;
     let mut missing = Vec::new();
     let mut denied = Vec::new();
-    for ch in &channels {
-        if ctx.is_cancelled() {
-            r.warn("run is shutting down: remaining logs not copied");
+    let mut oversized = Vec::new();
+    for (i, ch) in channels.iter().enumerate() {
+        if stop.should_stop() {
+            stop.report(
+                r,
+                &format!(
+                    "{} not copied: {}",
+                    plural(channels.len() - i, "log"),
+                    channels[i..].join(", ")
+                ),
+            );
             break;
         }
         let name = evtx_file_name(ch);
@@ -224,12 +418,26 @@ fn copy_raw_offline(ctx: &Ctx, r: &mut CollectorReport) {
                 missing.push(*ch);
                 continue;
             }
+            Ok(m) if m.len() > MAX_RAW_EVTX_BYTES => {
+                ctx.log(format!(
+                    "skipped {} ({} bytes > {MAX_RAW_EVTX_BYTES})",
+                    src.display(),
+                    m.len()
+                ));
+                oversized.push(format!(
+                    "{ch} ({:.1} GB)",
+                    m.len() as f64 / (1024 * MB) as f64
+                ));
+                continue;
+            }
             _ => {}
         }
+        // head(): only matters if the file grew past the cap since the check above; the
+        // head keeps the file header, so the copy stays parsable.
         match ctx.copy_capped(
             &src,
             &format!("{EVENTS_RAW_DIR}/{name}"),
-            CopyLimits::UNLIMITED,
+            CopyLimits::head(MAX_RAW_EVTX_BYTES),
         ) {
             Ok(c) => {
                 copied += 1;
@@ -245,6 +453,13 @@ fn copy_raw_offline(ctx: &Ctx, r: &mut CollectorReport) {
         }
     }
     report_denied(r, "copying", "log", &denied, Some(&dir));
+    if !oversized.is_empty() {
+        r.warn(format!(
+            "not copied, over the {} GB cap (key events are still read from the original): {}",
+            MAX_RAW_EVTX_BYTES / (1024 * MB),
+            oversized.join(", ")
+        ));
+    }
     if !missing.is_empty() {
         r.note(format!(
             "skipped {} not present on the target: {}",
@@ -253,7 +468,8 @@ fn copy_raw_offline(ctx: &Ctx, r: &mut CollectorReport) {
         ));
     }
     r.note(format!(
-        "copied {copied} of {} logs ({:.1} MB) from {} (whole files, not limited to --days)",
+        "copied {copied} of {} logs ({:.1} MB) from {} (whole files, not limited to --days; \
+         files over 1 GB skipped)",
         channels.len(),
         bytes as f64 / MB as f64,
         dir.display()
@@ -304,27 +520,48 @@ impl Collector for KeyEvents {
     }
 
     fn run(&self, ctx: &Ctx) -> Result<CollectorReport> {
-        let mut r = CollectorReport::default();
-        let collected = if ctx.target.is_offline() {
-            key_events_offline(ctx, &mut r)
-        } else {
-            key_events_live(ctx, &mut r)
-        };
-        let Some(events) = collected else {
+        run_key_events(ctx, &Stopper::new(ctx, soft_deadline(self.budget())))
+    }
+}
+
+/// The key-events collector with an injectable stop condition.
+fn run_key_events(ctx: &Ctx, stop: &Stopper) -> Result<CollectorReport> {
+    let mut r = CollectorReport::default();
+    let collected = if ctx.target.is_offline() {
+        // Big stack: see PARSER_STACK_BYTES.
+        match with_big_stack(|| key_events_offline(ctx, &mut r, stop)) {
+            Some(c) => c,
+            None => {
+                ctx.log("could not start the parser thread; parsing on the collector thread");
+                key_events_offline(ctx, &mut r, stop)
+            }
+        }
+    } else {
+        key_events_live(ctx, &mut r, stop)
+    };
+    let partial = stop.deadline_hit();
+    let events = match collected {
+        Some(events) => events,
+        // Stopped before any channel was done: still write the (empty) files.
+        None if partial => Vec::new(),
+        None => {
             r.warn("no channel could be read: key_events.* not written");
             return Ok(r);
-        };
-        let (mut events, dropped) = cap_newest(events, MAX_PER_KEY);
-        for ((provider, id), n) in &dropped {
-            r.note(format!(
-                "{provider}/{id}: kept the newest {MAX_PER_KEY}, dropped {n} older"
-            ));
         }
-        sort_events(&mut events);
-        write_key_events(ctx, &events)?;
-        r.note(format!("{} key events written", events.len()));
-        Ok(r)
+    };
+    let (mut events, dropped) = cap_newest(events, MAX_PER_KEY);
+    for ((provider, id), n) in &dropped {
+        r.note(format!(
+            "{provider}/{id}: kept the newest {MAX_PER_KEY}, dropped {n} older"
+        ));
     }
+    sort_events(&mut events);
+    write_key_events(ctx, &events)?;
+    r.note(format!("{} key events written", events.len()));
+    if partial {
+        r.note(PARTIAL_NOTE);
+    }
+    Ok(r)
 }
 
 /// Write `key_events.jsonl` and `key_events.txt` (events already sorted).
@@ -409,10 +646,25 @@ fn collapse_ws(s: &str) -> String {
 
 /// First `max` chars, with `...` if cut.
 fn shorten(s: &str, max: usize) -> String {
-    match s.char_indices().nth(max) {
-        Some((i, _)) => format!("{}...", &s[..i]),
+    match char_prefix(s, max) {
+        Some(head) => format!("{head}..."),
         None => s.to_string(),
     }
+}
+
+/// The first `max` chars of `s` (never splits a char), or `None` if `s` has at most `max`.
+fn char_prefix(s: &str, max: usize) -> Option<&str> {
+    let (i, _) = s.char_indices().nth(max)?;
+    // `i` comes from char_indices, so it is a boundary; `get` keeps this panic-free anyway.
+    Some(s.get(..i).unwrap_or(s))
+}
+
+/// Largest char boundary `<= i` (`s.len()` if `i` is past the end).
+fn floor_char_boundary(s: &str, i: usize) -> usize {
+    if i >= s.len() {
+        return s.len();
+    }
+    (0..=i).rev().find(|&j| s.is_char_boundary(j)).unwrap_or(0)
 }
 
 /// `Critical`, `Error`, ...; 0 (LogAlways) is shown as Information like Event Viewer does.
@@ -429,7 +681,13 @@ fn level_name(level: u8) -> String {
 
 /// RFC3339 UTC with milliseconds: `2026-12-01T08:15:30.123Z`.
 fn format_time(t: Timestamp) -> String {
-    t.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+    use std::fmt::Write as _;
+    // `write!` instead of `to_string()`: a formatting error must not panic.
+    let mut s = String::new();
+    if write!(s, "{}", t.strftime("%Y-%m-%dT%H:%M:%S%.3fZ")).is_err() {
+        return t.to_string();
+    }
+    s
 }
 
 /// FILETIME (100 ns since 1601) → Timestamp.
@@ -509,10 +767,12 @@ struct LiveStats {
     rendered: u64,
     render_errors: u64,
     capped: u64,
+    /// Events whose processing panicked (skipped).
+    isolation: Isolation,
 }
 
 /// `None` if no channel could be queried at all.
-fn key_events_live(ctx: &Ctx, r: &mut CollectorReport) -> Option<Vec<KeyEvent>> {
+fn key_events_live(ctx: &Ctx, r: &mut CollectorReport, stop: &Stopper) -> Option<Vec<KeyEvent>> {
     let render_ctx = match create_system_render_context() {
         Ok(h) => h,
         Err(e) => {
@@ -525,15 +785,35 @@ fn key_events_live(ctx: &Ctx, r: &mut CollectorReport) -> Option<Vec<KeyEvent>> 
     let mut stats = LiveStats::default();
     let mut ok_channels = 0usize;
     let mut missing = Vec::new();
-    for ch in key_event_channels() {
-        if ctx.is_cancelled() {
-            r.warn("run is shutting down: remaining channels not queried");
+    let channels = key_event_channels();
+    for (i, ch) in channels.iter().copied().enumerate() {
+        if stop.should_stop() {
+            stop.report(
+                r,
+                &format!(
+                    "{} not queried: {}",
+                    plural(channels.len() - i, "channel"),
+                    channels[i..].join(", ")
+                ),
+            );
             break;
         }
         let t = Instant::now();
         let before = out.len();
-        let res =
-            query_channel_key_events(ctx, ch, &render_ctx, &mut publishers, &mut stats, &mut out);
+        let res = query_channel_key_events(
+            ctx,
+            ch,
+            &render_ctx,
+            &mut publishers,
+            &mut stats,
+            &mut out,
+            stop,
+        );
+        if stop.deadline_hit() {
+            r.warn(format!(
+                "soft deadline reached while reading {ch}: only its newest events were read"
+            ));
+        }
         match res {
             Ok(()) => {
                 ok_channels += 1;
@@ -570,6 +850,7 @@ fn key_events_live(ctx: &Ctx, r: &mut CollectorReport) -> Option<Vec<KeyEvent>> 
             stats.render_errors
         ));
     }
+    stats.isolation.report(ctx, r, "events");
     r.note(format!(
         "queried {ok_channels} channels: {} candidate events, {} key events rendered, {} \
          publishers without message metadata",
@@ -586,8 +867,20 @@ fn key_events_live(ctx: &Ctx, r: &mut CollectorReport) -> Option<Vec<KeyEvent>> 
     (ok_channels > 0).then_some(out)
 }
 
+/// Per-channel state of the live query.
+struct LiveChannel<'a> {
+    channel: &'a str,
+    since: &'a Since,
+    render_ctx: &'a EvtHandle,
+    /// Record ids already taken (the query may be split into groups that overlap).
+    seen_records: HashSet<u64>,
+    /// Events taken per (lower-case provider, id), for the `MAX_PER_KEY` cap.
+    per_key: HashMap<(String, u32), usize>,
+    bufs: RenderBuffers,
+}
+
 /// Query one channel newest-first and append its key events to `out`. Per (provider, id)
-/// only the `MAX_PER_KEY` newest are rendered.
+/// only the `MAX_PER_KEY` newest are rendered. Stops quietly (`Ok`) when `stop` says so.
 fn query_channel_key_events(
     ctx: &Ctx,
     channel: &str,
@@ -595,6 +888,7 @@ fn query_channel_key_events(
     publishers: &mut PublisherCache,
     stats: &mut LiveStats,
     out: &mut Vec<KeyEvent>,
+    stop: &Stopper,
 ) -> Result<(), EvtError> {
     let clauses = key_event_clauses(channel);
     if clauses.is_empty() {
@@ -602,9 +896,14 @@ fn query_channel_key_events(
     }
     // One query with every clause; if the XPath is rejected (too complex), smaller groups.
     let mut groups: Vec<Vec<String>> = vec![clauses.clone()];
-    let mut seen_records: HashSet<u64> = HashSet::new();
-    let mut per_key: HashMap<(String, u32), usize> = HashMap::new();
-    let mut bufs = RenderBuffers::default();
+    let mut st = LiveChannel {
+        channel,
+        since: &ctx.since,
+        render_ctx,
+        seen_records: HashSet::new(),
+        per_key: HashMap::new(),
+        bufs: RenderBuffers::default(),
+    };
     let mut gi = 0;
     while gi < groups.len() {
         let xpath = key_event_query(&ctx.since, &groups[gi]);
@@ -623,7 +922,7 @@ fn query_channel_key_events(
         gi += 1;
         let mut handles = [0isize; 64];
         loop {
-            if ctx.is_cancelled() {
+            if stop.should_stop() {
                 return Ok(());
             }
             let mut returned = 0u32;
@@ -642,78 +941,97 @@ fn query_channel_key_events(
                 .map(|&h| EvtHandle(EVT_HANDLE(h)))
                 .collect();
             for ev in &batch {
+                if stop.should_stop() {
+                    // `batch` is dropped on return: every handle gets closed.
+                    return Ok(());
+                }
                 stats.seen += 1;
-                let sys = match render_system(render_ctx, ev, &mut bufs.values) {
-                    Ok(s) => s,
-                    Err(_) => {
-                        stats.render_errors += 1;
-                        continue;
-                    }
-                };
-                if !is_key_event(channel, &sys.provider, sys.event_id) {
-                    continue;
-                }
-                if !seen_records.insert(sys.record_id) {
-                    continue;
-                }
-                if let Some(t) = sys.time
-                    && !ctx.since.contains(t)
-                {
-                    continue;
-                }
-                let n = per_key
-                    .entry((sys.provider.to_ascii_lowercase(), sys.event_id))
-                    .or_default();
-                *n += 1;
-                if *n > MAX_PER_KEY {
-                    // Newest first: everything past the cap is older than what we kept.
-                    stats.capped += 1;
-                    out.push(KeyEvent {
-                        provider: sys.provider,
-                        event_id: sys.event_id,
-                        // Placeholder (no time ⇒ sorts oldest); cap_newest drops it and
-                        // reports the count. Cheap: nothing else is rendered.
-                        time: String::new(),
-                        channel: channel.to_string(),
-                        record_id: sys.record_id,
-                        ..KeyEvent::default()
-                    });
-                    continue;
-                }
-                let (data, computer_xml) = match render_xml(ev, &mut bufs.xml) {
-                    Ok(xml) => match parse_event_xml(&xml) {
-                        Ok(p) => (p.data, p.computer),
-                        Err(_) => {
-                            stats.render_errors += 1;
-                            (BTreeMap::new(), String::new())
-                        }
-                    },
-                    Err(_) => {
-                        stats.render_errors += 1;
-                        (BTreeMap::new(), String::new())
-                    }
-                };
-                let message = publishers.format(&sys.provider, ev, &mut bufs.message);
-                stats.rendered += 1;
-                out.push(KeyEvent {
-                    time: sys.time.map(format_time).unwrap_or_default(),
-                    channel: channel.to_string(),
-                    level: level_name(sys.level),
-                    record_id: sys.record_id,
-                    computer: if sys.computer.is_empty() {
-                        computer_xml
-                    } else {
-                        sys.computer
-                    },
-                    message,
-                    data,
-                    provider: sys.provider,
-                    event_id: sys.event_id,
-                });
+                // One odd event must not take the whole collector down: isolate it.
+                let mut isolation = std::mem::take(&mut stats.isolation);
+                isolation.run(|| handle_live_event(&mut st, ev, publishers, stats, out));
+                stats.isolation = isolation;
             }
         }
     }
     Ok(())
+}
+
+/// Render one queried event and append it to `out` if it is a key event in the window.
+fn handle_live_event(
+    st: &mut LiveChannel<'_>,
+    ev: &EvtHandle,
+    publishers: &mut PublisherCache,
+    stats: &mut LiveStats,
+    out: &mut Vec<KeyEvent>,
+) {
+    let sys = match render_system(st.render_ctx, ev, &mut st.bufs.values) {
+        Ok(s) => s,
+        Err(_) => {
+            stats.render_errors += 1;
+            return;
+        }
+    };
+    if !is_key_event(st.channel, &sys.provider, sys.event_id) {
+        return;
+    }
+    if !st.seen_records.insert(sys.record_id) {
+        return;
+    }
+    if let Some(t) = sys.time
+        && !st.since.contains(t)
+    {
+        return;
+    }
+    let n = st
+        .per_key
+        .entry((sys.provider.to_ascii_lowercase(), sys.event_id))
+        .or_default();
+    *n += 1;
+    if *n > MAX_PER_KEY {
+        // Newest first: everything past the cap is older than what we kept.
+        stats.capped += 1;
+        out.push(KeyEvent {
+            provider: sys.provider,
+            event_id: sys.event_id,
+            // Placeholder (no time ⇒ sorts oldest); cap_newest drops it and
+            // reports the count. Cheap: nothing else is rendered.
+            time: String::new(),
+            channel: st.channel.to_string(),
+            record_id: sys.record_id,
+            ..KeyEvent::default()
+        });
+        return;
+    }
+    let (data, computer_xml) = match render_xml(ev, &mut st.bufs.xml) {
+        Ok(xml) => match parse_event_xml(&xml) {
+            Ok(p) => (p.data, p.computer),
+            Err(_) => {
+                stats.render_errors += 1;
+                (BTreeMap::new(), String::new())
+            }
+        },
+        Err(_) => {
+            stats.render_errors += 1;
+            (BTreeMap::new(), String::new())
+        }
+    };
+    let message = publishers.format(&sys.provider, ev, &mut st.bufs.message);
+    stats.rendered += 1;
+    out.push(KeyEvent {
+        time: sys.time.map(format_time).unwrap_or_default(),
+        channel: st.channel.to_string(),
+        level: level_name(sys.level),
+        record_id: sys.record_id,
+        computer: if sys.computer.is_empty() {
+            computer_xml
+        } else {
+            sys.computer
+        },
+        message,
+        data,
+        provider: sys.provider,
+        event_id: sys.event_id,
+    });
 }
 
 #[derive(Default)]
@@ -987,8 +1305,8 @@ fn format_message(meta: &EvtHandle, ev: &EvtHandle, buf: &mut Vec<u16>) -> Optio
 // Key events, offline (evtx crate)
 // ---------------------------------------------------------------------------------------------
 
-/// `None` if no log could be read at all.
-fn key_events_offline(ctx: &Ctx, r: &mut CollectorReport) -> Option<Vec<KeyEvent>> {
+/// `None` if no log could be read at all. Runs on the big-stack parser thread.
+fn key_events_offline(ctx: &Ctx, r: &mut CollectorReport, stop: &Stopper) -> Option<Vec<KeyEvent>> {
     let dir = offline_logs_dir(ctx);
     if let Err(e) = fs::metadata(&dir) {
         r.warn(format!(
@@ -1003,9 +1321,17 @@ fn key_events_offline(ctx: &Ctx, r: &mut CollectorReport) -> Option<Vec<KeyEvent
     let mut total = EvtxStats::default();
     let mut missing = Vec::new();
     let mut denied = Vec::new();
-    for ch in key_event_channels() {
-        if ctx.is_cancelled() {
-            r.warn("run is shutting down: remaining logs not parsed");
+    let channels = key_event_channels();
+    for (i, ch) in channels.iter().copied().enumerate() {
+        if stop.should_stop() {
+            stop.report(
+                r,
+                &format!(
+                    "{} not parsed: {}",
+                    plural(channels.len() - i, "log"),
+                    channels[i..].join(", ")
+                ),
+            );
             break;
         }
         let path = dir.join(evtx_file_name(ch));
@@ -1026,18 +1352,31 @@ fn key_events_offline(ctx: &Ctx, r: &mut CollectorReport) -> Option<Vec<KeyEvent
         };
         let t = Instant::now();
         let before = out.len();
-        match parse_evtx(file, ch, &ctx.since, &|| ctx.is_cancelled(), &mut out) {
+        match parse_evtx(file, ch, &ctx.since, stop, &mut out) {
             Ok(st) => {
                 ok += 1;
                 ctx.log(format!(
-                    "{ch}: {} records, {} bad, {} key events in {:.1}s",
+                    "{ch}: {} records, {} bad, {} key events in {:.1}s{}",
                     st.records,
                     st.bad,
                     out.len() - before,
-                    t.elapsed().as_secs_f64()
+                    t.elapsed().as_secs_f64(),
+                    if st.stopped { " (stopped early)" } else { "" }
                 ));
-                total.records += st.records;
-                total.bad += st.bad;
+                if st.stopped && stop.deadline_hit() {
+                    r.warn(format!(
+                        "soft deadline reached while parsing {ch}: the rest of it was not read"
+                    ));
+                }
+                if st.parser_panicked {
+                    r.warn(format!(
+                        "{}: the evtx parser failed internally after {} records; the rest of \
+                         this log was skipped",
+                        path.display(),
+                        st.records
+                    ));
+                }
+                total.add(&st);
             }
             Err(e) => r.warn(format!("{}: {e:#}", path.display())),
         }
@@ -1053,6 +1392,7 @@ fn key_events_offline(ctx: &Ctx, r: &mut CollectorReport) -> Option<Vec<KeyEvent
     if total.bad > 0 {
         r.note(format!("{} unreadable records skipped", total.bad));
     }
+    total.isolation.report(ctx, r, "records");
     r.note(format!(
         "parsed {ok} logs offline: {} records, {} key events (no message text offline)",
         total.records,
@@ -1061,101 +1401,152 @@ fn key_events_offline(ctx: &Ctx, r: &mut CollectorReport) -> Option<Vec<KeyEvent
     (ok > 0).then_some(out)
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default)]
 pub(crate) struct EvtxStats {
     /// Records read successfully.
     pub records: u64,
-    /// Records the parser or our XML reader could not handle.
+    /// Records the parser or our XML reader could not handle (includes `isolation.panics`).
     pub bad: u64,
+    /// Records whose processing panicked (skipped).
+    pub isolation: Isolation,
+    /// The parser itself panicked; the rest of the file was skipped.
+    pub parser_panicked: bool,
+    /// Stopped early (cancelled or soft deadline).
+    pub stopped: bool,
+}
+
+impl EvtxStats {
+    fn add(&mut self, o: &EvtxStats) {
+        self.records += o.records;
+        self.bad += o.bad;
+        self.isolation.panics += o.isolation.panics;
+        if self.isolation.first.is_none() {
+            self.isolation.first.clone_from(&o.isolation.first);
+        }
+    }
 }
 
 /// Parse one .evtx with the `evtx` crate; append the key events of `channel` inside `since`
 /// to `out`. Bad records are counted, never fatal; only an unreadable file header is an error.
+/// Each record's processing is isolated with `catch_unwind`; a panic inside the parser's
+/// iterator ends this file (its state is unknown then). Call it on a thread with a big stack
+/// ([`with_big_stack`]): `num_threads(1)` keeps all parsing on the calling thread.
 pub(crate) fn parse_evtx<R: io::Read + io::Seek>(
     reader: R,
     channel: &str,
     since: &Since,
-    cancelled: &dyn Fn() -> bool,
+    stop: &Stopper,
     out: &mut Vec<KeyEvent>,
 ) -> Result<EvtxStats> {
-    let settings = evtx::ParserSettings::new().indent(false);
-    let mut parser = evtx::EvtxParser::from_read_seek(reader)
+    let mut st = EvtxStats::default();
+    // Single-threaded: with more threads the crate parses chunks on rayon's pool, whose
+    // threads have small stacks (and the `multithreading` feature is on in Cargo.toml).
+    let settings = evtx::ParserSettings::new().indent(false).num_threads(1);
+    let parser = st
+        .isolation
+        .run(|| evtx::EvtxParser::from_read_seek(reader))
+        .context("the evtx parser failed internally on the file header")?;
+    let mut parser = parser
         .context("not a readable .evtx file")?
         .with_configuration(settings);
-    let mut st = EvtxStats::default();
-    for (i, rec) in parser.records().enumerate() {
-        if i % 1024 == 0 && cancelled() {
+    let mut records = parser.records();
+    let mut i = 0u64;
+    loop {
+        if i.is_multiple_of(64) && stop.should_stop() {
+            st.stopped = true;
             break;
         }
-        let rec = match rec {
-            Ok(r) => r,
-            Err(_) => {
+        i += 1;
+        let Some(next) = st.isolation.run(|| records.next()) else {
+            st.parser_panicked = true;
+            break;
+        };
+        let rec = match next {
+            None => break,
+            Some(Ok(r)) => r,
+            Some(Err(_)) => {
                 st.bad += 1;
                 continue;
             }
         };
         st.records += 1;
-        // Cheap pre-filter on provider + id before the full parse.
-        if let Some((provider, id)) = quick_system(&rec.data)
-            && !is_key_event(channel, &provider, id)
-        {
-            continue;
-        }
-        let p = match parse_event_xml(&rec.data) {
-            Ok(p) => p,
-            Err(_) => {
-                st.bad += 1;
-                continue;
-            }
-        };
-        if !is_key_event(channel, &p.provider, p.event_id) {
-            continue;
-        }
-        let time = p
-            .time
-            .or_else(|| Timestamp::from_nanosecond(rec.timestamp.as_nanosecond()).ok());
-        if let Some(t) = time
-            && !since.contains(t)
-        {
-            continue;
-        }
-        out.push(KeyEvent {
-            time: time.map(format_time).unwrap_or_default(),
-            channel: channel.to_string(),
-            provider: p.provider,
-            event_id: p.event_id,
-            level: p.level.map(level_name).unwrap_or_default(),
-            record_id: if p.record_id != 0 {
-                p.record_id
-            } else {
-                rec.event_record_id
-            },
-            computer: p.computer,
-            message: String::new(),
-            data: p.data,
+        let converted = st.isolation.run(|| {
+            let fallback_time = Timestamp::from_nanosecond(rec.timestamp.as_nanosecond()).ok();
+            key_event_from_xml(
+                &rec.data,
+                channel,
+                since,
+                fallback_time,
+                rec.event_record_id,
+            )
         });
+        match converted {
+            Some(Ok(Some(e))) => out.push(e),
+            Some(Ok(None)) => {}
+            Some(Err(_)) => st.bad += 1,
+            None => {} // counted in st.isolation
+        }
     }
+    st.bad += st.isolation.panics;
     Ok(st)
 }
 
+/// One event's XML → [`KeyEvent`] if it is a key event of `channel` inside `since`
+/// (`Ok(None)` otherwise). `fallback_*` are used when the XML lacks the time / record id.
+fn key_event_from_xml(
+    xml: &str,
+    channel: &str,
+    since: &Since,
+    fallback_time: Option<Timestamp>,
+    fallback_record_id: u64,
+) -> Result<Option<KeyEvent>, String> {
+    // Cheap pre-filter on provider + id before the full parse.
+    if let Some((provider, id)) = quick_system(xml)
+        && !is_key_event(channel, &provider, id)
+    {
+        return Ok(None);
+    }
+    let p = parse_event_xml(xml)?;
+    if !is_key_event(channel, &p.provider, p.event_id) {
+        return Ok(None);
+    }
+    let time = p.time.or(fallback_time);
+    if let Some(t) = time
+        && !since.contains(t)
+    {
+        return Ok(None);
+    }
+    Ok(Some(KeyEvent {
+        time: time.map(format_time).unwrap_or_default(),
+        channel: channel.to_string(),
+        provider: p.provider,
+        event_id: p.event_id,
+        level: p.level.map(level_name).unwrap_or_default(),
+        record_id: if p.record_id != 0 {
+            p.record_id
+        } else {
+            fallback_record_id
+        },
+        computer: p.computer,
+        message: String::new(),
+        data: p.data,
+    }))
+}
+
 /// Provider name and EventID straight from the XML text, `None` if not obvious (then the
-/// caller does the full parse).
+/// caller does the full parse). Only splits at ASCII delimiters, so never mid-char.
 fn quick_system(xml: &str) -> Option<(Cow<'_, str>, u32)> {
-    let p = xml.find("<Provider ")?;
-    let rest = &xml[p..];
-    let end_tag = rest.find('>')?;
-    let tag = &rest[..end_tag];
-    let n = tag.find(" Name=\"")? + " Name=\"".len();
-    let name_len = tag[n..].find('"')?;
-    let name = &tag[n..n + name_len];
+    let start = xml.find("<Provider ")?;
+    let (tag, _) = xml.get(start..)?.split_once('>')?;
+    let (_, after_name) = tag.split_once(" Name=\"")?;
+    let (name, _) = after_name.split_once('"')?;
     if name.contains('&') {
         return None;
     }
-    let e = xml.find("<EventID")?;
-    let rest = &xml[e..];
-    let gt = rest.find('>')?;
-    let lt = rest[gt..].find('<')?;
-    let id: u32 = rest[gt + 1..gt + lt].trim().parse().ok()?;
+    let (_, after_id) = xml.split_once("<EventID")?;
+    let (_, body) = after_id.split_once('>')?;
+    let (text, _) = body.split_once('<')?;
+    let id: u32 = text.trim().parse().ok()?;
     Some((Cow::Borrowed(name), id))
 }
 
@@ -1247,8 +1638,8 @@ fn collect_leaves(e: &XmlElem, out: &mut BTreeMap<String, String>) {
 
 /// Insert, renaming to `key_2`, `key_3`... if taken; caps the value length.
 fn insert_unique(map: &mut BTreeMap<String, String>, key: String, value: String) {
-    let value = match value.char_indices().nth(MAX_DATA_VALUE_CHARS) {
-        Some((i, _)) => format!("{}...(truncated)", &value[..i]),
+    let value = match char_prefix(&value, MAX_DATA_VALUE_CHARS) {
+        Some(head) => format!("{head}...(truncated)"),
         None => value,
     };
     let mut k = key.clone();
@@ -1338,11 +1729,14 @@ fn parse_xml(s: &str) -> Result<XmlElem, String> {
             None => Some(e),
         }
     };
+    // Every offset below comes from `find` of an ASCII delimiter plus ASCII lengths, so it is
+    // a char boundary; `get` keeps a mistake from turning into a panic.
+    const BAD_OFFSET: &str = "internal: offset not on a char boundary";
     while pos < s.len() {
-        let rest = &s[pos..];
+        let rest = s.get(pos..).ok_or(BAD_OFFSET)?;
         if !rest.starts_with('<') {
             let end = rest.find('<').unwrap_or(rest.len());
-            let raw = &rest[..end];
+            let raw = rest.get(..end).ok_or(BAD_OFFSET)?;
             if let Some(top) = stack.last_mut()
                 && !raw.trim().is_empty()
             {
@@ -1359,15 +1753,15 @@ fn parse_xml(s: &str) -> Result<XmlElem, String> {
         } else if rest.starts_with("<![CDATA[") {
             let end = rest.find("]]>").ok_or("unterminated CDATA")?;
             if let Some(top) = stack.last_mut() {
-                top.children
-                    .push(XmlNode::Text(rest["<![CDATA[".len()..end].to_string()));
+                let text = rest.get("<![CDATA[".len()..end).ok_or(BAD_OFFSET)?;
+                top.children.push(XmlNode::Text(text.to_string()));
             }
             pos += end + 3;
         } else if rest.starts_with("<!") {
             pos += rest.find('>').ok_or("unterminated <!")? + 1;
         } else if let Some(after) = rest.strip_prefix("</") {
             let gt = after.find('>').ok_or("unterminated end tag")?;
-            let name = local_name(after[..gt].trim());
+            let name = local_name(after.get(..gt).ok_or(BAD_OFFSET)?.trim());
             pos += 2 + gt + 1;
             // Pop up to the matching element (lenient with stray end tags).
             if !stack.iter().any(|e| e.name == name) {
@@ -1402,8 +1796,11 @@ fn parse_xml(s: &str) -> Result<XmlElem, String> {
 }
 
 /// Parse `<name a="b" ...>` or `<name .../>` at the start of `s`. Returns the element, whether
-/// it is self-closing, and the bytes consumed.
+/// it is self-closing, and the bytes consumed. Scans bytes, but every slice starts and ends
+/// next to an ASCII delimiter (or at the end), so it is on a char boundary; `sub` uses `get`
+/// so a mistake would be an `Err`, not a panic.
 fn parse_start_tag(s: &str) -> Result<(XmlElem, bool, usize), String> {
+    let sub = |a: usize, z: usize| s.get(a..z).ok_or("internal: offset not on a char boundary");
     let b = s.as_bytes();
     let mut i = 1;
     let name_start = i;
@@ -1414,7 +1811,7 @@ fn parse_start_tag(s: &str) -> Result<(XmlElem, bool, usize), String> {
         return Err("empty tag name".into());
     }
     let mut elem = XmlElem {
-        name: local_name(&s[name_start..i]),
+        name: local_name(sub(name_start, i)?),
         ..XmlElem::default()
     };
     loop {
@@ -1438,7 +1835,7 @@ fn parse_start_tag(s: &str) -> Result<(XmlElem, bool, usize), String> {
         while i < b.len() && b[i] != b'=' && b[i] != b'>' && !b[i].is_ascii_whitespace() {
             i += 1;
         }
-        let aname = s[an_start..i].to_string();
+        let aname = sub(an_start, i)?.to_string();
         while i < b.len() && b[i].is_ascii_whitespace() {
             i += 1;
         }
@@ -1463,7 +1860,7 @@ fn parse_start_tag(s: &str) -> Result<(XmlElem, bool, usize), String> {
         if i >= b.len() {
             return Err("unterminated attribute value".into());
         }
-        let value = decode_entities(&s[v_start..i]).into_owned();
+        let value = decode_entities(sub(v_start, i)?).into_owned();
         i += 1;
         elem.attrs.push((local_attr(&aname), value));
     }
@@ -1478,6 +1875,10 @@ fn local_attr(name: &str) -> String {
     }
 }
 
+/// Decode the five named XML entities and numeric character references; anything else
+/// (unknown or unterminated entities) is kept literally. Every slice index is a char
+/// boundary: `&` and `;` are ASCII, and the entity search window is cut with
+/// [`floor_char_boundary`] (a fixed byte cut used to panic on text like `R&amp;D 工具`).
 fn decode_entities(s: &str) -> Cow<'_, str> {
     if !s.contains('&') {
         return Cow::Borrowed(s);
@@ -1485,11 +1886,16 @@ fn decode_entities(s: &str) -> Cow<'_, str> {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let tail = &rest[amp..];
-        let semi = tail[..tail.len().min(12)].find(';');
+        let Some((before, tail)) = rest.split_at_checked(amp) else {
+            break; // unreachable: `find` returns a char boundary
+        };
+        out.push_str(before);
+        let window = tail
+            .get(..floor_char_boundary(tail, MAX_ENTITY_BYTES))
+            .unwrap_or(tail);
+        let semi = window.find(';');
         let decoded = semi.and_then(|semi| {
-            let ent = &tail[1..semi];
+            let ent = tail.get(1..semi)?;
             let c = match ent {
                 "lt" => Some('<'),
                 "gt" => Some('>'),
@@ -1509,14 +1915,15 @@ fn decode_entities(s: &str) -> Cow<'_, str> {
             };
             c.map(|c| (c, semi + 1))
         });
-        match decoded {
-            Some((c, len)) => {
+        // `tail` starts with the ASCII `&`, and `len` ends right after the ASCII `;`.
+        match decoded.and_then(|(c, len)| Some((c, tail.get(len..)?))) {
+            Some((c, after)) => {
                 out.push(c);
-                rest = &tail[len..];
+                rest = after;
             }
             None => {
                 out.push('&');
-                rest = &tail[1..];
+                rest = tail.get(1..).unwrap_or_default();
             }
         }
     }
@@ -1885,16 +2292,25 @@ mod tests {
         assert_eq!(e.kind(), EvtErrKind::NotFound);
     }
 
+    /// A fresh temp dir for one test.
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crashlogs-evt-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     /// Live export of System (last 2 days) read back with the offline parser: proves both
     /// paths on real data. Non-elevated users can read System.
     #[test]
     fn live_export_then_offline_parse() {
-        let dir = std::env::temp_dir().join(format!(
-            "crashlogs-evt-test-{}-{}",
-            std::process::id(),
-            Timestamp::now().as_millisecond()
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = temp_dir("export");
         let dst = dir.join(evtx_file_name("System"));
         let since = Since::new(2);
         export_channel("System", &since.xpath(), &dst).expect("export System");
@@ -1904,7 +2320,7 @@ mod tests {
 
         let mut out = Vec::new();
         let f = open_shared(&dst).unwrap();
-        let st = parse_evtx(f, "System", &Since::new(3650), &|| false, &mut out).unwrap();
+        let st = parse_evtx(f, "System", &Since::new(3650), &Stopper::never(), &mut out).unwrap();
         eprintln!(
             "System (2 days): {} records, {} bad, {} key events",
             st.records,
@@ -1929,7 +2345,7 @@ mod tests {
                 io::Cursor::new(b"not an evtx".to_vec()),
                 "System",
                 &since,
-                &|| false,
+                &Stopper::never(),
                 &mut out
             )
             .is_err()
@@ -1958,6 +2374,478 @@ mod tests {
         let txt = fs::read_to_string(ctx.staging.join(r"events\key_events.txt")).unwrap();
         assert_eq!(txt.lines().count(), events.len());
         assert!(kctx.files_of("Key events").len() == 2);
+        let _ = fs::remove_dir_all(&ctx.staging);
+    }
+
+    // ---- regression tests for the review findings ----------------------------------------
+
+    /// Strings that panicked in `decode_entities` (fixed 12-byte cut inside a multi-byte char).
+    const PANIC_STRINGS: [(&str, &str); 3] = [
+        ("R&amp;D 工具", "R&D 工具"),
+        ("&amp;Ünïcödé", "&Ünïcödé"),
+        ("a &amp;日本語", "a &日本語"),
+    ];
+
+    #[test]
+    fn decode_entities_multibyte() {
+        for (input, want) in PANIC_STRINGS {
+            assert_eq!(decode_entities(input), want, "{input:?}");
+        }
+        assert_eq!(decode_entities("&#x1F600;&#20855;"), "😀具");
+        assert_eq!(decode_entities("&#xD800;"), "\u{FFFD}");
+        assert_eq!(decode_entities("&#99999999999;x"), "&#99999999999;x");
+        assert_eq!(decode_entities("&工具;&"), "&工具;&");
+        assert_eq!(decode_entities("&#;&amp"), "&#;&amp");
+        // Every alignment of an entity (or a lone &) against multi-byte text after it.
+        for ent in ["&amp;", "&", "&#x41;", "&bogus", "&#1234567;", "&lt"] {
+            for pad in 0..16 {
+                for mb in ["工具", "Ü", "😀", "é", "\u{10FFFF}"] {
+                    let s = format!("{ent}{}{}", "x".repeat(pad), mb.repeat(4));
+                    let d = decode_entities(&s);
+                    if ent == "&amp;" {
+                        assert_eq!(d, format!("&{}", &s[5..]), "{s:?}");
+                    } else if ent == "&#x41;" {
+                        assert_eq!(d, format!("A{}", &s[6..]), "{s:?}");
+                    } else if ent != "&#1234567;" {
+                        assert_eq!(d, s, "{s:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The panic strings through the whole offline path: XML → `KeyEvent` → JSONL + timeline.
+    #[test]
+    fn xml_to_key_event_multibyte() {
+        let now = format_time(Timestamp::now());
+        let xml = format!(
+            r#"<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System><Provider Name="Microsoft-Windows-Kernel-Power"/><EventID>41</EventID><Level>1</Level><TimeCreated SystemTime="{now}"/><EventRecordID>9</EventRecordID><Computer>PC-工具</Computer></System><EventData><Data Name="a">{}</Data><Data Name="b">{}</Data><Data Name="c">{}</Data><Data Name="{}">attr</Data></EventData></Event>"#,
+            PANIC_STRINGS[0].0, PANIC_STRINGS[1].0, PANIC_STRINGS[2].0, PANIC_STRINGS[0].0
+        );
+        let e = key_event_from_xml(&xml, "System", &Since::new(30), None, 0)
+            .expect("parses")
+            .expect("is a key event");
+        assert_eq!(e.data["a"], PANIC_STRINGS[0].1);
+        assert_eq!(e.data["b"], PANIC_STRINGS[1].1);
+        assert_eq!(e.data["c"], PANIC_STRINGS[2].1);
+        assert_eq!(e.data[PANIC_STRINGS[0].1], "attr");
+        assert_eq!((e.computer.as_str(), e.record_id), ("PC-工具", 9));
+        let line = serde_json::to_string(&e).unwrap();
+        assert_eq!(serde_json::from_str::<KeyEvent>(&line).unwrap(), e);
+        let t = timeline_line(&e);
+        assert!(t.contains("a=R&D 工具 b=&Ünïcödé c=a &日本語"), "{t}");
+        // Same strings in a provider name (quick_system bails on '&', full parse decodes).
+        let xml2 = xml.replace("Microsoft-Windows-Kernel-Power", "Kernel&amp;Ünïcödé 工具");
+        assert!(quick_system(&xml2).is_none());
+        assert_eq!(
+            key_event_from_xml(&xml2, "System", &Since::new(30), None, 0),
+            Ok(None),
+            "not a key event, but no panic"
+        );
+        assert_eq!(
+            parse_event_xml(&xml2).unwrap().provider,
+            "Kernel&Ünïcödé 工具"
+        );
+    }
+
+    /// Random XML-ish strings mixing entities, tags and multi-byte chars: nothing panics.
+    #[test]
+    fn xml_fuzz_never_panics() {
+        const TOKENS: &[&str] = &[
+            "&",
+            ";",
+            "#",
+            "x",
+            "a",
+            "1",
+            "<",
+            ">",
+            "/",
+            "=",
+            "\"",
+            "'",
+            " ",
+            "工",
+            "Ü",
+            "😀",
+            "!",
+            "[",
+            "]",
+            "?",
+            "-",
+            "&amp;",
+            "&#x41;",
+            "&#",
+            "<Event>",
+            "</Event>",
+            "<System>",
+            "</System>",
+            "<Provider Name=\"",
+            "<EventID>",
+            "</EventID>",
+            "<EventData>",
+            "<Data Name='",
+            "</Data>",
+            "<![CDATA[",
+            "]]>",
+            "<!--",
+            "-->",
+            "<?x",
+            "?>",
+        ];
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let since = Since::new(30);
+        for _ in 0..20_000 {
+            let n = (next() % 40) as usize;
+            let s: String = (0..n)
+                .map(|_| TOKENS[(next() % TOKENS.len() as u64) as usize])
+                .collect();
+            let _ = decode_entities(&s);
+            let _ = parse_event_xml(&s);
+            let _ = quick_system(&s);
+            let _ = key_event_from_xml(&s, "System", &since, None, 0);
+        }
+    }
+
+    #[test]
+    fn truncation_at_char_boundaries() {
+        assert_eq!(char_prefix("", 0), None);
+        assert_eq!(char_prefix("a", 0), Some(""));
+        assert_eq!(char_prefix("日本語テキスト", 3), Some("日本語"));
+        assert_eq!(char_prefix("日本語", 3), None);
+        assert_eq!(char_prefix("😀😀😀", 2), Some("😀😀"));
+        assert_eq!(char_prefix("a😀b", 1), Some("a"));
+        assert_eq!(char_prefix("a😀b", 2), Some("a😀"));
+
+        assert_eq!(floor_char_boundary("a工", 0), 0);
+        assert_eq!(floor_char_boundary("a工", 2), 1);
+        assert_eq!(floor_char_boundary("a工", 3), 1);
+        assert_eq!(floor_char_boundary("a工", 4), 4);
+        assert_eq!(floor_char_boundary("a工", 100), 4);
+        assert_eq!(floor_char_boundary("😀", 3), 0);
+        assert_eq!(floor_char_boundary("", 5), 0);
+
+        // Timeline cut (200 chars) on emoji / CJK, at and around the limit.
+        for unit in ["😀", "工", "é", "a"] {
+            for n in [199, 200, 201, 400] {
+                let s = unit.repeat(n);
+                let cut = shorten(&s, TIMELINE_TEXT_CHARS);
+                if n > TIMELINE_TEXT_CHARS {
+                    assert_eq!(cut, format!("{}...", unit.repeat(TIMELINE_TEXT_CHARS)));
+                } else {
+                    assert_eq!(cut, s);
+                }
+                let mut e = ev("X", 1, "2026-01-01T00:00:00.000Z", 1);
+                e.message = s;
+                let line = timeline_line(&e);
+                let text = line.split("X/1  ").nth(1).unwrap();
+                let want = if n > TIMELINE_TEXT_CHARS {
+                    TIMELINE_TEXT_CHARS + 3
+                } else {
+                    n
+                };
+                assert_eq!(text.chars().count(), want);
+            }
+        }
+
+        // Data value cut (8192 chars).
+        for unit in ["😀", "工", "a😀"] {
+            for n in [MAX_DATA_VALUE_CHARS, MAX_DATA_VALUE_CHARS + 1] {
+                let mut m = BTreeMap::new();
+                let v = unit.repeat(n);
+                insert_unique(&mut m, "k".into(), v.clone());
+                let chars = v.chars().count();
+                if chars > MAX_DATA_VALUE_CHARS {
+                    let head: String = v.chars().take(MAX_DATA_VALUE_CHARS).collect();
+                    assert_eq!(m["k"], format!("{head}...(truncated)"));
+                } else {
+                    assert_eq!(m["k"], v);
+                }
+            }
+        }
+        // ...and through the XML parser.
+        let xml = format!(
+            "<Event><System/><EventData><Data Name='x'>{}</Data></EventData></Event>",
+            "工具😀".repeat(5000)
+        );
+        let p = parse_event_xml(&xml).unwrap();
+        assert_eq!(
+            p.data["x"].chars().count(),
+            MAX_DATA_VALUE_CHARS + "...(truncated)".len()
+        );
+    }
+
+    #[test]
+    fn isolation_counts_panicking_items_as_bad() {
+        let mut iso = Isolation::default();
+        let mut ok = Vec::new();
+        for i in 0..10 {
+            if let Some(v) = iso.run(|| {
+                if i == 3 || i == 7 {
+                    panic!("bad event {i}");
+                }
+                i * 2
+            }) {
+                ok.push(v);
+            }
+        }
+        assert_eq!(ok, [0, 2, 4, 8, 10, 12, 16, 18]);
+        assert_eq!(iso.panics, 2);
+        assert_eq!(iso.first.as_deref(), Some("bad event 3"));
+
+        let ctx = test_ctx("evt-iso").scoped("Key events");
+        let mut r = CollectorReport::default();
+        iso.report(&ctx, &mut r, "events");
+        assert!(r.warnings.is_empty());
+        assert!(
+            r.notes
+                .iter()
+                .any(|n| n.starts_with("2 bad events skipped") && n.contains("bad event 3")),
+            "{r:?}"
+        );
+        let _ = fs::remove_dir_all(&ctx.staging);
+    }
+
+    #[test]
+    fn big_stack_thread() {
+        // ~64 MB of stack: overflows a normal thread (1-8 MB), fits PARSER_STACK_BYTES.
+        fn deep(n: u32) -> u64 {
+            let buf = std::hint::black_box([n as u8; 4096]);
+            if n == 0 {
+                u64::from(buf[0])
+            } else {
+                deep(n - 1) + u64::from(buf[4095] & 1)
+            }
+        }
+        assert_eq!(with_big_stack(|| deep(16_000)), Some(8_000));
+        assert!(
+            panic::catch_unwind(|| with_big_stack(|| -> u32 { panic!("inside") })).is_err(),
+            "a panic on the parser thread is re-raised on the caller"
+        );
+    }
+
+    #[test]
+    fn soft_deadline_values() {
+        let d = soft_deadline(Duration::from_secs(300)).unwrap();
+        let lead = d - Instant::now();
+        assert!(lead <= Duration::from_secs(280) && lead > Duration::from_secs(270));
+        let d = soft_deadline(Duration::from_secs(10)).unwrap();
+        let lead = d - Instant::now();
+        assert!(lead <= Duration::from_secs(5) && lead > Duration::from_secs(4));
+        let s = Stopper::never();
+        assert!(!s.should_stop() && !s.deadline_hit());
+    }
+
+    /// A deadline that has already passed: both collectors stop at once, key_events.* are
+    /// still written (empty) and the output is marked partial.
+    #[test]
+    fn soft_deadline_writes_partial_files() {
+        let ctx = test_ctx("evt-deadline");
+        let kctx = ctx.scoped("Key events");
+        let stop = Stopper::new(&kctx, Some(Instant::now()));
+        let r = run_key_events(&kctx, &stop).unwrap();
+        assert!(r.notes.iter().any(|n| n == PARTIAL_NOTE), "{r:?}");
+        assert!(
+            r.warnings
+                .iter()
+                .any(|w| w.starts_with("soft deadline reached: ")),
+            "{r:?}"
+        );
+        let jsonl = fs::read_to_string(ctx.staging.join(r"events\key_events.jsonl")).unwrap();
+        assert_eq!(jsonl, "");
+        assert!(ctx.staging.join(r"events\key_events.txt").is_file());
+
+        let rctx = ctx.scoped("Event logs (raw)");
+        let r = run_raw(&rctx, &Stopper::new(&rctx, Some(Instant::now())));
+        assert!(r.notes.iter().any(|n| n == PARTIAL_NOTE), "{r:?}");
+        assert!(rctx.files_of("Event logs (raw)").is_empty());
+
+        // A deadline far away changes nothing.
+        let r = run_raw(&rctx, &Stopper::never());
+        assert!(!r.notes.iter().any(|n| n == PARTIAL_NOTE), "{r:?}");
+        let _ = fs::remove_dir_all(&ctx.staging);
+    }
+
+    /// Bytes of a real .evtx (System, last `days` days) exported from this machine.
+    fn exported_system_evtx(days: u32) -> Vec<u8> {
+        let dir = temp_dir("sample");
+        let dst = dir.join("System.evtx");
+        export_channel("System", &Since::new(days).xpath(), &dst).expect("export System");
+        let bytes = fs::read(&dst).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        bytes
+    }
+
+    /// Deliberately damaged copies of a real .evtx (as from a failing disk): parsing them
+    /// never panics or overflows the stack, whatever it manages to read.
+    #[test]
+    fn corrupted_evtx_does_not_crash() {
+        let good = exported_system_evtx(7);
+        const HEADER: usize = 0x1000;
+        const CHUNK: usize = 0x10000;
+        assert!(good.len() > HEADER, "export too small: {}", good.len());
+        let chunks = (good.len() - HEADER).div_ceil(CHUNK);
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut variants: Vec<(String, Vec<u8>)> = Vec::new();
+        for round in 0..6 {
+            // Random byte flips all over the chunks (records, string/template tables).
+            let mut b = good.clone();
+            for _ in 0..(50 << round) {
+                let i = HEADER + (rnd() as usize) % (b.len() - HEADER);
+                b[i] ^= (rnd() as u8) | 1;
+            }
+            variants.push((format!("flips x{}", 50 << round), b));
+        }
+        // Garbage in every chunk header (offsets, record numbers, table pointers).
+        let mut b = good.clone();
+        for c in 0..chunks {
+            let start = HEADER + c * CHUNK;
+            for i in start + 8..(start + 0x200).min(b.len()) {
+                b[i] = rnd() as u8;
+            }
+        }
+        variants.push(("chunk headers".into(), b));
+        // A zeroed 4 KiB hole in the middle of every chunk.
+        let mut b = good.clone();
+        for c in 0..chunks {
+            let start = HEADER + c * CHUNK + CHUNK / 2;
+            let end = (start + 0x1000).min(b.len());
+            if start < end {
+                b[start..end].fill(0);
+            }
+        }
+        variants.push(("zeroed holes".into(), b));
+        // Record bodies overwritten with 0xFF / repeated template-instance tokens.
+        let mut b = good.clone();
+        for (i, x) in b.iter_mut().enumerate().skip(HEADER + 0x200) {
+            if i % 61 < 8 {
+                *x = if i % 2 == 0 { 0x0C } else { 0xFF };
+            }
+        }
+        variants.push(("token spam".into(), b));
+        // Cut mid-chunk.
+        variants.push((
+            "truncated".into(),
+            good[..HEADER + (good.len() - HEADER) / 2 + 333].to_vec(),
+        ));
+
+        let since = Since::new(3650);
+        for (name, bytes) in variants {
+            let mut out = Vec::new();
+            let res = with_big_stack(|| {
+                parse_evtx(
+                    io::Cursor::new(bytes),
+                    "System",
+                    &since,
+                    &Stopper::never(),
+                    &mut out,
+                )
+            })
+            .expect("parser thread started");
+            match res {
+                Ok(st) => eprintln!(
+                    "{name}: {} records, {} bad ({} panics), parser panicked: {}, {} key events",
+                    st.records,
+                    st.bad,
+                    st.isolation.panics,
+                    st.parser_panicked,
+                    out.len()
+                ),
+                Err(e) => eprintln!("{name}: rejected: {e:#}"),
+            }
+            assert!(out.iter().all(|e| e.channel == "System"));
+        }
+    }
+
+    /// Offline mode end to end on a fake target holding a real System.evtx and a damaged
+    /// Application.evtx: both collectors finish and write their files.
+    #[test]
+    fn offline_end_to_end_with_damaged_log() {
+        use crate::ctx::Settings;
+        use crate::target::Target;
+
+        let good = exported_system_evtx(2);
+        let root = temp_dir("offline-root");
+        let logs = root.join(r"Windows\System32\winevt\Logs");
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(logs.join("System.evtx"), &good).unwrap();
+        let mut bad = good.clone();
+        for i in (0x1000..bad.len()).step_by(37) {
+            bad[i] ^= 0xA5;
+        }
+        fs::write(logs.join("Application.evtx"), &bad).unwrap();
+
+        let base = test_ctx("evt-offline");
+        let mut settings: Settings = (*base).clone();
+        settings.target = Target::Offline { root: root.clone() };
+        let ctx = Ctx::new(settings).unwrap();
+
+        let kctx = ctx.scoped("Key events");
+        let r = run_key_events(&kctx, &Stopper::never()).unwrap();
+        eprintln!("offline key events: {r:?}");
+        assert!(
+            r.notes
+                .iter()
+                .any(|n| n.starts_with("parsed 2 logs offline")),
+            "{r:?}"
+        );
+        assert!(!r.notes.iter().any(|n| n == PARTIAL_NOTE));
+        let jsonl = fs::read_to_string(ctx.staging.join(r"events\key_events.jsonl")).unwrap();
+        for l in jsonl.lines() {
+            let e: KeyEvent = serde_json::from_str(l).unwrap();
+            assert!(is_key_event(&e.channel, &e.provider, e.event_id));
+        }
+
+        let rctx = ctx.scoped("Event logs (raw)");
+        let r = run_raw(&rctx, &Stopper::never());
+        assert!(
+            r.notes.iter().any(|n| n.starts_with("copied 2 of ")),
+            "{r:?}"
+        );
+        assert_eq!(
+            fs::read(ctx.staging.join(r"events\raw\Application.evtx")).unwrap(),
+            bad
+        );
+
+        // Deadline already passed, offline: partial, but the files are still written.
+        let stop = Stopper::new(&kctx, Some(Instant::now()));
+        let r = run_key_events(&kctx, &stop).unwrap();
+        assert!(r.notes.iter().any(|n| n == PARTIAL_NOTE), "{r:?}");
+        assert!(ctx.staging.join(r"events\key_events.jsonl").is_file());
+
+        let _ = fs::remove_dir_all(&ctx.staging);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A passed deadline stops the evtx loop before the first record.
+    #[test]
+    fn parse_evtx_stops_at_deadline() {
+        let good = exported_system_evtx(2);
+        let ctx = test_ctx("evt-parse-stop");
+        let stop = Stopper::new(&ctx, Some(Instant::now()));
+        let mut out = Vec::new();
+        let st = parse_evtx(
+            io::Cursor::new(good),
+            "System",
+            &Since::new(3650),
+            &stop,
+            &mut out,
+        )
+        .unwrap();
+        assert!(st.stopped && stop.deadline_hit());
+        assert_eq!((st.records, out.len()), (0, 0));
         let _ = fs::remove_dir_all(&ctx.staging);
     }
 }
