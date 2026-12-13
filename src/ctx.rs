@@ -80,6 +80,9 @@ struct Inner {
     /// rel → note for the manifest (`truncated: ...`, `possibly incomplete: ...`).
     file_notes: Mutex<BTreeMap<String, String>>,
     budget: Mutex<Budget>,
+    /// Where the archive goes plus the fallback output dirs (set by main; see
+    /// [`Ctx::set_output_dirs`]).
+    output_dirs: Mutex<Vec<PathBuf>>,
 }
 
 /// Staging byte accounting. Counts bytes written through the helpers (`copy_*`, `write_*`)
@@ -209,9 +212,21 @@ impl Ctx {
                     peak: 0,
                     files: HashMap::new(),
                 }),
+                output_dirs: Mutex::new(Vec::new()),
             }),
             scope: "main",
         })
+    }
+
+    /// main.rs: the chosen output dir first, then the fallback output locations. Read by
+    /// collectors that look for files crashlogs wrote on earlier runs (`*-stress.txt`).
+    pub fn set_output_dirs(&self, dirs: Vec<PathBuf>) {
+        *lock(&self.inner.output_dirs) = dirs;
+    }
+
+    /// See [`Ctx::set_output_dirs`]; empty unless main set it.
+    pub fn output_dirs(&self) -> Vec<PathBuf> {
+        lock(&self.inner.output_dirs).clone()
     }
 
     /// A copy of this context whose logs and outputs are attributed to `scope`.

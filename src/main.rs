@@ -25,7 +25,7 @@ use crashlogs::model::{
 };
 use crashlogs::runner::{self, CollectorReport};
 use crashlogs::target::{self, Detection, StagingCandidate};
-use crashlogs::{analysis, collectors};
+use crashlogs::{analysis, collectors, stress};
 use crashlogs::{errln, outln};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -40,6 +40,14 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     if let Some(Cmd::Unpack { file, dir }) = &cli.command {
         return unpack(file, dir.as_deref());
+    }
+    if let Some(Cmd::Stress { minutes }) = &cli.command {
+        let code = stress::standalone(&cli, *minutes);
+        if !cli.no_pause {
+            outln!("\nPress Enter to close...");
+            let _ = io::stdin().lock().read_line(&mut String::new());
+        }
+        return code;
     }
 
     let (code, det) = collect(&cli);
@@ -168,6 +176,11 @@ fn collect(cli: &Cli) -> (ExitCode, Option<Detection>) {
         }
     };
     let _scratch = ScratchGuard(ctx.clone());
+    // Where earlier runs left their files (previous stability tests).
+    let mut out_dirs = vec![out.dir.clone()];
+    out_dirs.extend(target::output_candidates(&det).into_iter().map(|(d, _)| d));
+    out_dirs.dedup();
+    ctx.set_output_dirs(out_dirs);
     if let Some(b) = cli.max_bytes {
         ctx.set_staging_budget(b);
     }
@@ -440,6 +453,9 @@ fn collect(cli: &Cli) -> (ExitCode, Option<Detection>) {
             if !cli.no_open && !det.target.is_offline() && !det.winpe {
                 open_explorer(&info.path);
             }
+            // The archive is complete and synced (finish() fsyncs every part): only now
+            // the optional stability test that may crash the PC.
+            stress::after_archive(cli, &det, &info.parts);
             (ExitCode::SUCCESS, Some(det))
         }
         Err(fail) => {

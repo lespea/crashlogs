@@ -55,6 +55,7 @@ pub const ANALYSIS_INPUTS: &[&str] = &[
     "wer/inventory.json",
     "logs/srt/",
     "logs/setupapi.dev.log",
+    "stress/",
 ];
 
 /// Does `rel` (archive-relative, `/` separators) match [`ANALYSIS_INPUTS`]? Case-insensitive.
@@ -92,6 +93,18 @@ fn glob_match(pat: &str, s: &str) -> bool {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// stress/ (collectors/stress_prev.rs)
+// ---------------------------------------------------------------------------------------------
+
+/// contract: collectors/stress_prev.rs. Copies of the `crashlogs-*-stress.txt` files that
+/// earlier runs left in the output locations (format: see `crate::stress`), newest 5 by
+/// modification time, each <= 1 MiB (head), under their original file names.
+pub const STRESS_DIR: &str = "stress";
+/// contract: collectors/stress_prev.rs. JSON array of the file names copied into
+/// [`STRESS_DIR`], newest first; `[]` when no earlier stability test was found.
+pub const STRESS_INDEX_JSON: &str = "stress/index.json";
 
 // ---------------------------------------------------------------------------------------------
 // events/ (eventlog.rs)

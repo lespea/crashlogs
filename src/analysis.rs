@@ -25,6 +25,7 @@ use serde_json::{Map, Value};
 
 use crate::ctx::{Ctx, decode_text};
 use crate::model::{self, Manifest, SUMMARY_JSON, SUMMARY_TXT, Status as CollectorStatus};
+use crate::stress::StressFile;
 
 pub use crate::model::{
     REAGENT_XML, REG_COMPUTER_NAME_JSON, SRT_SESSIONS_JSON, WER_INVENTORY_JSON,
@@ -677,6 +678,8 @@ pub struct Inputs {
     pub target_free: Option<(u64, u64)>,
     /// Computer name of the target install (registry/ComputerName.json), useful offline.
     pub target_host: Option<String>,
+    /// Earlier stability tests (`stress/`), newest first: (file name, parsed).
+    pub stress: In<Vec<(String, StressFile)>>,
 }
 
 type Reader<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
@@ -843,6 +846,7 @@ impl Inputs {
             reagent_xml: ld.text(REAGENT_XML, false),
             device_installs,
             target_free: None,
+            stress: load_stress(&ld),
             env: env.clone(),
         }
     }
@@ -859,6 +863,19 @@ impl Inputs {
     fn cim_rows(&self, class: &str) -> &[Value] {
         self.cim(class).unwrap_or(&[])
     }
+}
+
+/// `stress/index.json` (names, newest first) and the files it names.
+fn load_stress(ld: &Loader<'_>) -> In<Vec<(String, StressFile)>> {
+    let names: Vec<String> = serde_json::from_value(ld.json(model::STRESS_INDEX_JSON, false)?)
+        .map_err(|e| format!("{} has an unexpected shape: {e}", model::STRESS_INDEX_JSON))?;
+    Ok(names
+        .into_iter()
+        .filter_map(|n| {
+            let t = ld.text(&format!("{}/{n}", model::STRESS_DIR), false).ok()?;
+            Some((n, crate::stress::parse(&t)))
+        })
+        .collect())
 }
 
 /// Parse key_events.jsonl; returns (events sorted by time, malformed line count).
@@ -2008,6 +2025,7 @@ pub fn analyze(i: &Inputs) -> Summary {
                 ("hw.disk_events", check_disk_events),
                 ("hw.memory_diagnostic", check_memdiag),
                 ("hw.thermal", check_thermal),
+                ("hw.stress", check_stress),
             ],
         ),
         (
@@ -3592,6 +3610,171 @@ fn check_thermal(i: &Inputs, f: &Facts) -> CheckResult {
         r.push(format!(
             "ACPI thermal zones now: {} (ACPI zones are often inaccurate)",
             z.join(", ")
+        ));
+    }
+    r
+}
+
+/// What an earlier crashlogs stability test (`stress/*-stress.txt`) showed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StressClass {
+    /// No FINISHED line: the PC crashed/froze (or the window was closed) during the test.
+    Unfinished,
+    Pass,
+    Memory,
+    Cpu,
+    Whea,
+    Thermal,
+    /// FAIL without a known cause.
+    Fail,
+}
+
+fn stress_class(s: &StressFile) -> StressClass {
+    if s.finished.is_none() {
+        return StressClass::Unfinished;
+    }
+    match (s.cause.as_deref(), s.result.as_deref()) {
+        (Some("memory"), _) => StressClass::Memory,
+        (Some("cpu"), _) => StressClass::Cpu,
+        (Some("whea"), _) => StressClass::Whea,
+        (Some("thermal"), _) => StressClass::Thermal,
+        (_, Some("PASS")) => StressClass::Pass,
+        _ => StressClass::Fail,
+    }
+}
+
+/// Crash/unexpected-restart events within 24 h after `start`.
+fn crashes_after(f: &Facts, start: Timestamp) -> Vec<String> {
+    let end = add_secs(start, 86_400);
+    let within = |t: Option<Timestamp>| t.filter(|t| *t >= start && *t <= end);
+    let mut v: Vec<(Timestamp, String)> = Vec::new();
+    for b in &f.bsods {
+        if let Some(t) = within(b.time) {
+            v.push((t, format!("BSOD {} at {}", code_name(b.code), fmt_ts(t))));
+        }
+    }
+    for k in &f.kp41 {
+        if let Some(t) = within(k.time) {
+            let code = k
+                .bugcheck
+                .map_or(String::new(), |c| format!(", bugcheck {}", code_str(c)));
+            v.push((
+                t,
+                format!(
+                    "Kernel-Power 41 (unexpected restart{code}) at {}",
+                    fmt_ts(t)
+                ),
+            ));
+        }
+    }
+    for e in &f.e6008 {
+        if let Some(t) = within(e.time) {
+            v.push((
+                t,
+                format!("EventLog 6008 unexpected shutdown at {}", fmt_ts(t)),
+            ));
+        }
+    }
+    v.sort_by_key(|x| x.0);
+    v.into_iter().map(|x| x.1).collect()
+}
+
+fn check_stress(i: &Inputs, f: &Facts) -> CheckResult {
+    const ID: &str = "hw.stress";
+    let tests = match &i.stress {
+        Ok(t) => t,
+        Err(e) => {
+            return CheckResult::unknown(ID, "Earlier stability tests not available", e.clone());
+        }
+    };
+    let Some((name, s)) = tests.first() else {
+        return CheckResult::new(
+            ID,
+            CheckStatus::Ok,
+            "No crashlogs stability test has run yet",
+        )
+        .ev("it runs after the archive is saved (default 5 minutes, or: crashlogs.exe stress)");
+    };
+    let started = s
+        .started
+        .as_deref()
+        .map(ascii)
+        .unwrap_or_else(|| "?".into());
+    let verdict = s.verdict.as_deref().map(ascii).unwrap_or_default();
+    let mut r = match stress_class(s) {
+        StressClass::Unfinished => {
+            let mut r = CheckResult::new(
+                ID,
+                CheckStatus::Bad,
+                format!(
+                    "The previous stability test did not finish - the PC probably crashed under load ({started})"
+                ),
+            );
+            if let Some(p) = s.running_phase() {
+                r.push(format!("it stopped during the {} phase", ascii(p)));
+            }
+            match s.started_time() {
+                Some(t) => {
+                    let c = crashes_after(f, t);
+                    if c.is_empty() {
+                        r.push("no BSOD/Kernel-Power 41/6008 event found in the 24h after it started (or the window was just closed)");
+                    }
+                    for line in c.iter().take(5) {
+                        r.push(format!("after it started: {line}"));
+                    }
+                }
+                None => r.push("start time unreadable"),
+            }
+            r
+        }
+        StressClass::Pass => CheckResult::new(
+            ID,
+            CheckStatus::Ok,
+            format!("The previous stability test passed ({started})"),
+        )
+        .ev(verdict),
+        StressClass::Thermal => CheckResult::new(
+            ID,
+            CheckStatus::Warn,
+            format!("The previous stability test was stopped: overheating ({started})"),
+        )
+        .ev(verdict),
+        StressClass::Memory | StressClass::Cpu | StressClass::Whea | StressClass::Fail => {
+            CheckResult::new(
+                ID,
+                CheckStatus::Bad,
+                format!("The previous stability test FAILED ({started})"),
+            )
+            .ev(verdict)
+        }
+    };
+    if s.injected {
+        r.push("NOTE: fault injection was active (CRASHLOGS_STRESS_INJECT): a deliberate test of the tool, not a real error");
+    }
+    if s.error_lines > 0 {
+        r.push(format!("{} error line(s) in the test log", s.error_lines));
+    }
+    if let Some(w) = &s.whea_during {
+        r.push(format!("WHEA events during the test: {}", ascii(w)));
+    }
+    if let Some(t) = &s.throttling {
+        r.push(format!("throttling: {}", ascii(t)));
+    }
+    r.push(format!("file: {}/{}", model::STRESS_DIR, ascii(name)));
+    for (n, o) in tests.iter().skip(1).take(4) {
+        let what = match stress_class(o) {
+            StressClass::Unfinished => "did NOT finish (crash?)",
+            StressClass::Pass => "passed",
+            StressClass::Thermal => "stopped (overheating)",
+            _ => "FAILED",
+        };
+        r.push(format!(
+            "earlier test {}: {what} ({})",
+            o.started
+                .as_deref()
+                .map(ascii)
+                .unwrap_or_else(|| "?".into()),
+            ascii(n)
         ));
     }
     r
@@ -5453,6 +5636,29 @@ pub fn suspects(i: &Inputs, f: &Facts) -> (Vec<Suspect>, Vec<String>) {
     if hwc > 0 {
         hw.add_codes(hwc, 4, 20, code_list(Cat::Hw));
     }
+    // The newest crashlogs stability test.
+    let stress = i
+        .stress
+        .as_ref()
+        .ok()
+        .and_then(|v| v.first())
+        .filter(|(_, s)| !s.injected)
+        .map(|(_, s)| stress_class(s));
+    hw.flag(
+        stress == Some(StressClass::Unfinished),
+        6,
+        "crashlogs stability test did not finish (crash under load)",
+    );
+    hw.flag(
+        stress == Some(StressClass::Cpu),
+        12,
+        "crashlogs stability test: CPU core errors",
+    );
+    hw.flag(
+        matches!(stress, Some(StressClass::Whea | StressClass::Fail)),
+        10,
+        "crashlogs stability test failed",
+    );
     if hw.score > 0 {
         hw.flag(ram.xmp.is_some(), 2, "RAM above JEDEC (XMP/EXPO)");
     }
@@ -5476,6 +5682,11 @@ pub fn suspects(i: &Inputs, f: &Facts) -> (Vec<Suspect>, Vec<String>) {
         "Windows Memory Diagnostic errors",
     );
     rm.add(whea_by(&[47, 46]), 2, 10, "WHEA memory errors");
+    rm.flag(
+        stress == Some(StressClass::Memory),
+        12,
+        "crashlogs stability test: memory errors",
+    );
     if rm.score > 0 || ramc + ram2 > 0 {
         rm.flag(ram.xmp.is_some(), 3, "XMP/EXPO active");
         rm.flag(!ram.mixed.is_empty(), 2, "mixed modules");
@@ -8441,5 +8652,120 @@ mod tests {
             ri.evidence.iter().any(|e| e.contains("file date only")),
             "{ri:?}"
         );
+    }
+
+    // ---- stability tests (stress/) ------------------------------------------------------------
+
+    const STRESS_HEAD: &str = "crashlogs stability test\nARCHIVE crashlogs-PC-20261210-080000.tar.zst\nSTARTED 2026-12-10T08:05:00Z\nPLANNED 5 min: memory 135s\nPHASE memory START 2026-12-10T08:05:01Z\n";
+
+    fn stress_inputs(files: &[(&str, String)], events: &[String]) -> Inputs {
+        let names: Vec<&str> = files.iter().map(|f| f.0).collect();
+        let mut v: Vec<(String, String)> = files
+            .iter()
+            .map(|(n, t)| (format!("{}/{n}", model::STRESS_DIR), t.clone()))
+            .collect();
+        v.push((
+            model::STRESS_INDEX_JSON.into(),
+            serde_json::to_string(&names).unwrap(),
+        ));
+        v.push((model::KEY_EVENTS_JSONL.into(), events.join("\n")));
+        let refs: Vec<(&str, String)> = v.iter().map(|(a, b)| (a.as_str(), b.clone())).collect();
+        load(&refs, false)
+    }
+
+    #[test]
+    fn stress_none_yet() {
+        let s = analyze(&stress_inputs(&[], &[]));
+        let c = find(&s, "hw.stress");
+        assert_eq!(c.status, CheckStatus::Ok, "{c:?}");
+        assert!(c.title.contains("No crashlogs stability test"), "{c:?}");
+        let s = analyze(&load(&[], false));
+        assert_eq!(find(&s, "hw.stress").status, CheckStatus::Unknown);
+    }
+
+    #[test]
+    fn stress_unfinished_is_bad_and_correlates_crashes() {
+        let kp = ev(
+            "2026-12-10T08:09:30.000Z",
+            "System",
+            "Microsoft-Windows-Kernel-Power",
+            41,
+            "Critical",
+            &[("BugcheckCode", "0"), ("PowerButtonTimestamp", "0")],
+            "",
+        );
+        let older = format!(
+            "{STRESS_HEAD}PHASE memory END PASS 1.0s, 0 error(s)\nCAUSE none\nVERDICT No errors in 5 min.\nFINISHED 2026-12-10T08:10:00Z RESULT: PASS\n"
+        );
+        let s = analyze(&stress_inputs(
+            &[
+                (
+                    "crashlogs-PC-20261210-080000-stress.txt",
+                    STRESS_HEAD.into(),
+                ),
+                ("crashlogs-PC-20261201-080000-stress.txt", older),
+            ],
+            &[kp],
+        ));
+        let c = find(&s, "hw.stress");
+        assert_eq!(c.status, CheckStatus::Bad, "{c:?}");
+        assert!(c.title.contains("did not finish"), "{c:?}");
+        assert!(c.title.contains("2026-12-10T08:05:00Z"), "{c:?}");
+        assert!(
+            c.evidence.iter().any(|e| e.contains("memory phase")),
+            "{c:?}"
+        );
+        assert!(
+            c.evidence
+                .iter()
+                .any(|e| e.starts_with("after it started: Kernel-Power 41")),
+            "{c:?}"
+        );
+        assert!(c.evidence.iter().any(|e| e.contains("passed")), "{c:?}");
+        assert!(
+            s.top_suspects
+                .iter()
+                .any(|t| t.evidence.contains("did not finish")),
+            "{:?}",
+            s.top_suspects
+        );
+        assert_ascii_and_sections(&render_text(&s));
+    }
+
+    #[test]
+    fn stress_fail_and_pass() {
+        let fail = format!(
+            "{STRESS_HEAD}ERROR memory: thread 1, CPU 2, x\nPHASE memory END FAIL 1.0s, 1 error(s)\nCAUSE memory\nVERDICT {}\nFINISHED 2026-12-10T08:10:00Z RESULT: FAIL\n",
+            crate::stress::MEMORY_VERDICT
+        );
+        let s = analyze(&stress_inputs(&[("crashlogs-a-stress.txt", fail)], &[]));
+        let c = find(&s, "hw.stress");
+        assert_eq!(c.status, CheckStatus::Bad, "{c:?}");
+        assert!(
+            c.evidence.iter().any(|e| e.contains("disable EXPO/XMP")),
+            "{c:?}"
+        );
+        let top = s.top_suspects.first().expect("a suspect");
+        assert!(top.title.starts_with("RAM instability"), "{top:?}");
+
+        // The same result with fault injection: reported, but never a suspect.
+        let injected = format!(
+            "{STRESS_HEAD}NOTE fault injection active (CRASHLOGS_STRESS_INJECT=Mem)\nERROR memory: x\nPHASE memory END FAIL 1.0s, 1 error(s)\nCAUSE memory\nVERDICT v\nFINISHED 2026-12-10T08:10:00Z RESULT: FAIL\n"
+        );
+        let s = analyze(&stress_inputs(&[("crashlogs-c-stress.txt", injected)], &[]));
+        let c = find(&s, "hw.stress");
+        assert!(
+            c.evidence.iter().any(|e| e.contains("fault injection")),
+            "{c:?}"
+        );
+        assert!(s.top_suspects.is_empty(), "{:?}", s.top_suspects);
+
+        let pass = format!(
+            "{STRESS_HEAD}PHASE memory END PASS 1.0s, 0 error(s)\nCAUSE none\nVERDICT No errors in 5 min. This does NOT prove the PC is stable\nFINISHED 2026-12-10T08:10:00Z RESULT: PASS\n"
+        );
+        let s = analyze(&stress_inputs(&[("crashlogs-b-stress.txt", pass)], &[]));
+        let c = find(&s, "hw.stress");
+        assert_eq!(c.status, CheckStatus::Ok, "{c:?}");
+        assert!(c.title.contains("passed"), "{c:?}");
     }
 }
