@@ -1105,6 +1105,10 @@ pub struct Tev {
 pub struct Facts {
     pub bsods: Vec<Bsod>,
     pub wer_bluescreen_dups: usize,
+    /// WER BlueScreen reports dropped as re-sends of a crash already counted (same minidump).
+    pub wer_bluescreen_resent: usize,
+    /// Distinct crashes known only from WER re-sends whose minidump predates the window.
+    pub wer_bluescreen_old: usize,
     pub kp41: Vec<Kp41>,
     pub e6008: Vec<Tev>,
     pub app_crashes: Vec<AppCrash>,
@@ -1265,6 +1269,9 @@ impl Facts {
         // De-duplicate BSODs: BugCheck 1001 first, then WER BlueScreen, then Kernel-Power 41
         // codes without either (the dump was probably not written).
         const SAME_CRASH_SECS: i64 = 30 * 60;
+        let (wer, resent, old) = collapse_wer_resends(wer, i.env.cutoff);
+        f.wer_bluescreen_resent = resent;
+        f.wer_bluescreen_old = old;
         let (bsods, dups) = merge_wer_bluescreens(bug, wer);
         let mut bsods = bsods;
         f.wer_bluescreen_dups = dups;
@@ -1383,6 +1390,42 @@ fn params_match(a: &[String], b: &[String]) -> Option<bool> {
     (compared > 0).then_some(true)
 }
 
+/// Collapse WER BlueScreen re-sends. WER retries queued reports, so one crash can produce
+/// dozens of BlueScreen events, days or months later. Reports naming the same minidump are one
+/// crash (the earliest report is kept); a report whose minidump name dates the crash well
+/// before the event is re-timed to that date, and dropped when that date is before `cutoff`.
+/// Returns (reports, re-sends removed, distinct old crashes dropped).
+fn collapse_wer_resends(wer: Vec<Bsod>, cutoff: Timestamp) -> (Vec<Bsod>, usize, usize) {
+    let mut wer = wer;
+    wer.sort_by_key(|b| b.time);
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut old: BTreeSet<String> = BTreeSet::new();
+    let (mut out, mut resent) = (Vec::new(), 0);
+    for mut w in wer {
+        let key = w.dump.as_deref().map(|d| basename(d).to_ascii_lowercase());
+        if let Some(k) = &key
+            && (seen.contains(k) || old.contains(k))
+        {
+            resent += 1;
+            continue;
+        }
+        if let (Some(d), Some(t)) = (w.dump.as_deref(), w.time)
+            && let Some(crash) = minidump_name_time(d)
+            && t.as_second().saturating_sub(crash.as_second()) > WER_RESEND_SECS
+        {
+            // The name's local date may be a day off UTC: drop only when clearly older.
+            if add_secs(crash, 86_400) < cutoff {
+                old.extend(key);
+                continue;
+            }
+            w.time = Some(crash);
+        }
+        seen.extend(key);
+        out.push(w);
+    }
+    (out, resent, old.len())
+}
+
 /// Merge WER BlueScreen reports into the BugCheck 1001 list. A WER report is the same crash
 /// as an (unclaimed) BugCheck event with the same stop code when the parameters are
 /// numerically equal; only when one side lacks parameters does time decide (within 6 h:
@@ -1402,6 +1445,12 @@ fn merge_wer_bluescreens(bug: Vec<Bsod>, wer: Vec<Bsod>) -> (Vec<Bsod>, usize) {
     let mut dups = 0;
     for w in wer {
         let same_code = |b: &Bsod| normalize_code(b.code) == normalize_code(w.code);
+        let same_dump = |b: &Bsod| match (b.dump.as_deref(), w.dump.as_deref()) {
+            (Some(x), Some(y)) => basename(x).eq_ignore_ascii_case(basename(y)),
+            _ => false,
+        };
+        // 0) the same minidump file.
+        let by_dump = (0..n_bug).find(|&k| !claimed[k] && same_dump(&out[k]));
         // 1) parameters equal (nearest in time if several).
         let by_params = (0..n_bug)
             .filter(|&k| !claimed[k] && same_code(&out[k]))
@@ -1413,7 +1462,7 @@ fn merge_wer_bluescreens(bug: Vec<Bsod>, wer: Vec<Bsod>) -> (Vec<Bsod>, usize) {
             })
             .min_by_key(|&k| dist(out[k].time, w.time));
         // 2) no comparable parameters: nearest within the fallback window.
-        let pick = by_params.or_else(|| {
+        let pick = by_dump.or(by_params).or_else(|| {
             (0..n_bug)
                 .filter(|&k| !claimed[k] && same_code(&out[k]))
                 .filter(|&k| params_match(&out[k].params, &w.params).is_none())
@@ -1503,6 +1552,75 @@ fn bsod_from_bugcheck(e: &Ev) -> Option<Bsod> {
     })
 }
 
+/// Stop code and parameters from the signature values of a WER BlueScreen report
+/// (`p[0]` = P1, `p[1]` = P2, ...). Two layouts are in use:
+/// - Windows 10/11: P1 = stop code, P2..P5 = parameters, P6 = OS version (`10_0_26200`),
+///   P7 = service pack (`0_0`), P8 = product/suite (`768_1`).
+/// - Older builds: P1 = OS version (`6.1.7601.2.1.0.256.1`), P2 = locale (`1033`),
+///   P3 = stop code, P4..P7 = parameters.
+///
+/// Parameters stay aligned (a missing one is `""`) with trailing empties removed, so numeric
+/// matching compares the right pairs.
+pub fn wer_bluescreen_sig(p: &[&str]) -> Option<(u32, Vec<String>)> {
+    let at = |i: usize| p.get(i).map_or("", |s| s.trim());
+    let looks_version = |s: &str| s.contains('.') || s.contains('_');
+    let p1 = at(0);
+    let (code_at, params_at) = if looks_version(p1) {
+        (2, 3..7)
+    } else if !p1.is_empty() {
+        (0, 1..5)
+    } else if looks_version(at(5)) {
+        // Modern layout with the stop code missing: nothing usable.
+        return None;
+    } else {
+        (2, 3..7)
+    };
+    let (code, _) = parse_bugcheck_text(at(code_at))?;
+    let mut params: Vec<String> = params_at.map(|i| at(i).to_string()).collect();
+    while params.last().is_some_and(|s| s.is_empty()) {
+        params.pop();
+    }
+    Some((code, params))
+}
+
+/// The first `.dmp` path in a WER "attached files" list (one path per line, `\\?\` prefixes
+/// removed).
+pub fn wer_attached_dump(s: &str) -> Option<String> {
+    s.lines()
+        .map(|l| l.trim().trim_start_matches(r"\\?\"))
+        .find(|l| l.to_ascii_lowercase().ends_with(".dmp"))
+        .map(str::to_string)
+}
+
+/// The crash date encoded in a Windows minidump name (`MMDDYY-NNNNN-NN.dmp`, local date).
+pub fn minidump_name_date(path: &str) -> Option<jiff::civil::Date> {
+    let b = basename(path).as_bytes();
+    let d = |i: usize| -> Option<i8> {
+        let c = *b.get(i)?;
+        c.is_ascii_digit().then(|| (c - b'0') as i8)
+    };
+    if b.get(6) != Some(&b'-') {
+        return None;
+    }
+    let two = |i: usize| Some(d(i)? * 10 + d(i + 1)?);
+    jiff::civil::Date::new(2000 + i16::from(two(4)?), two(0)?, two(2)?).ok()
+}
+
+/// Noon UTC on the date in a minidump name: within about a day of the crash (the name uses the
+/// local date and carries no time).
+pub fn minidump_name_time(path: &str) -> Option<Timestamp> {
+    minidump_name_date(path)?
+        .at(12, 0, 0, 0)
+        .in_tz("UTC")
+        .ok()
+        .map(|z| z.timestamp())
+}
+
+/// WER re-sends queued BlueScreen reports (sometimes dozens of times, days or months after the
+/// crash). A report whose minidump name dates the crash more than this before the event is a
+/// re-send of an old crash.
+pub const WER_RESEND_SECS: i64 = 2 * 86_400;
+
 fn bsod_from_wer(e: &Ev) -> Option<Bsod> {
     let is_bs = e
         .data
@@ -1518,45 +1636,37 @@ fn bsod_from_wer(e: &Ev) -> Option<Bsod> {
         .into_iter()
         .find(|(_, v)| v.trim().eq_ignore_ascii_case("BlueScreen"))
         .map(|(n, _)| n);
-    // WER 1001 data: bucket, bucket type, event name, response, cab id, P1..P10.
-    // BlueScreen: P3 = stop code (hex, no 0x), P4..P7 = parameters.
-    let p3 = e
-        .get("P3")
-        .map(str::to_string)
-        .or_else(|| idx.and_then(|i| e.positional(i + 5)).map(str::to_string))
-        .or_else(|| e.msg_after("P3:"))?;
-    let (code, _) = parse_bugcheck_text(&p3)?;
-    // Parameters stay aligned (P4..P7); a missing one is "" so numeric matching compares the
-    // right pairs.
-    let mut params: Vec<String> = if ["P4", "P5", "P6", "P7"].iter().any(|k| e.get(k).is_some()) {
-        ["P4", "P5", "P6", "P7"]
-            .iter()
-            .map(|k| e.get(k).unwrap_or("").to_string())
-            .collect()
-    } else {
-        match idx {
-            Some(i) => (6..10)
-                .map(|k| e.positional(i + k).unwrap_or("").to_string())
-                .collect(),
-            None => ["P4:", "P5:", "P6:", "P7:"]
-                .iter()
-                .map(|l| {
-                    e.msg_after(l)
-                        .filter(|s| hex_param(s).is_some())
-                        .unwrap_or_default()
-                })
-                .collect(),
-        }
-    };
-    while params.last().is_some_and(|p| p.trim().is_empty()) {
-        params.pop();
-    }
+    // WER 1001 data: named P1..P10, else positional (bucket, bucket type, event name,
+    // response, cab id, P1..P10), else the message's "P1: ..." lines.
+    let named = (1..=10).any(|k| e.get(&format!("P{k}")).is_some());
+    let p: Vec<String> = (1..=8)
+        .map(|k| {
+            if named {
+                e.get(&format!("P{k}")).unwrap_or("").to_string()
+            } else if let Some(i) = idx {
+                e.positional(i + 2 + k).unwrap_or("").to_string()
+            } else {
+                e.msg_after(&format!("P{k}:")).unwrap_or_default()
+            }
+        })
+        .collect();
+    let p: Vec<&str> = p.iter().map(String::as_str).collect();
+    let (code, params) = wer_bluescreen_sig(&p)?;
+    let dump = e
+        .get("AttachedFiles")
+        .and_then(wer_attached_dump)
+        .or_else(|| {
+            let low = e.message.to_ascii_lowercase();
+            let at = low.find("attached files:")?;
+            wer_attached_dump(e.message.get(at..)?)
+        })
+        .or_else(|| e.data.iter().find_map(|(_, v)| wer_attached_dump(v)));
     Some(Bsod {
         time: e.time,
         code,
         params,
         source: "WER BlueScreen",
-        dump: None,
+        dump,
     })
 }
 
@@ -2919,6 +3029,12 @@ fn check_bsod(i: &Inputs, f: &Facts) -> CheckResult {
         r.push(format!(
             "({} WER BlueScreen report(s) matched BugCheck events and were not double-counted)",
             f.wer_bluescreen_dups
+        ));
+    }
+    if f.wer_bluescreen_resent > 0 || f.wer_bluescreen_old > 0 {
+        r.push(format!(
+            "(WER re-sent queued BlueScreen reports: {} repeat(s) of the same minidump not counted; {} crash(es) dated before the window by their minidump name left out)",
+            f.wer_bluescreen_resent, f.wer_bluescreen_old
         ));
     }
     r.push("timeline (newest last):".to_string());
@@ -9366,6 +9482,162 @@ mod tests {
             ],
         );
         assert_eq!((m.len(), d), (2, 1));
+    }
+
+    /// A Windows 11 WER BlueScreen event (P1 = stop code, P6 = OS version), as in a real
+    /// capture where WER re-sent its queue dozens of times.
+    fn wer_bluescreen_line(time: &str, p: [&str; 5], dump: &str) -> String {
+        let attached = format!(
+            "\\\\?\\C:\\WINDOWS\\Minidump\\{dump}\r\n\\\\?\\C:\\WINDOWS\\SystemTemp\\WER-1-0.sysdata.xml"
+        );
+        ev(
+            time,
+            "Application",
+            "Windows Error Reporting",
+            1001,
+            "Information",
+            &[
+                ("EventName", "BlueScreen"),
+                ("Bucket", ""),
+                ("BucketType", "0"),
+                ("P1", p[0]),
+                ("P2", p[1]),
+                ("P3", p[2]),
+                ("P4", p[3]),
+                ("P5", p[4]),
+                ("P6", "10_0_26200"),
+                ("P7", "0_0"),
+                ("P8", "768_1"),
+                ("P9", ""),
+                ("P10", ""),
+                ("AttachedFiles", &attached),
+                ("ReportStatus", "2051"),
+            ],
+            "",
+        )
+    }
+
+    // (11b) Windows 10/11 WER BlueScreen layout: P1 is the stop code, P2..P5 the parameters.
+    #[test]
+    fn wer_bluescreen_modern_layout() {
+        let line = wer_bluescreen_line(
+            &day(12, 4),
+            ["1a", "41792", "ffffb1bffad8aac0", "4000", "0"],
+            "080226-11375-01.dmp",
+        );
+        let (evs, _) = parse_events(&line);
+        let b = bsod_from_wer(&evs[0]).expect("BlueScreen");
+        assert_eq!(b.code, 0x1A);
+        assert_eq!(b.params, vec!["41792", "ffffb1bffad8aac0", "4000", "0"]);
+        assert_eq!(
+            b.dump.as_deref(),
+            Some("C:\\WINDOWS\\Minidump\\080226-11375-01.dmp")
+        );
+
+        // Message-only form of the same report.
+        let msg = "Fault bucket , type 0\r\nEvent Name: BlueScreen\r\nResponse: Not available\r\nCab Id: 0\r\n\r\nProblem signature:\r\nP1: 139\r\nP2: 3\r\nP3: ffffcd03530e7850\r\nP4: ffffcd03530e77a8\r\nP5: 0\r\nP6: 10_0_26200\r\nP7: 0_0\r\nP8: 768_1\r\nP9: \r\nP10: \r\n\r\nAttached files:\r\n\\\\?\\C:\\WINDOWS\\Minidump\\112926-9625-01.dmp\r\n\\\\?\\C:\\WINDOWS\\SystemTemp\\WER-9625-0.sysdata.xml\r\n";
+        let line = ev(
+            &day(12, 4),
+            "Application",
+            "Windows Error Reporting",
+            1001,
+            "Information",
+            &[],
+            msg,
+        );
+        let (evs, _) = parse_events(&line);
+        let b = bsod_from_wer(&evs[0]).expect("BlueScreen");
+        assert_eq!(b.code, 0x139);
+        assert_eq!(
+            b.params,
+            vec!["3", "ffffcd03530e7850", "ffffcd03530e77a8", "0"]
+        );
+        assert_eq!(
+            b.dump.as_deref(),
+            Some("C:\\WINDOWS\\Minidump\\112926-9625-01.dmp")
+        );
+
+        // Legacy layout (P1 = OS version) still reads P3.
+        let sig = |p: &[&str]| wer_bluescreen_sig(p).map(|(c, _)| c);
+        assert_eq!(
+            sig(&["6.1.7601.2.1.0.256.1", "1033", "124", "0"]),
+            Some(0x124)
+        );
+        assert_eq!(
+            sig(&["d1", "0", "2", "0", "fffff80000000000", "10_0_19045"]),
+            Some(0xD1)
+        );
+        // Modern layout with the stop code missing: no guess from a parameter.
+        assert_eq!(
+            sig(&["", "41792", "ffffb1bffad8aac0", "4000", "0", "10_0_26200"]),
+            None
+        );
+
+        assert_eq!(
+            minidump_name_date("C:\\WINDOWS\\Minidump\\112926-9625-01.dmp"),
+            Some(jiff::civil::date(2026, 11, 29))
+        );
+        assert_eq!(minidump_name_date("MEMORY.DMP"), None);
+        assert_eq!(minidump_name_date("WATCHDOG-20261123-2237.dmp"), None);
+    }
+
+    // (11c) WER re-sends of queued BlueScreen reports are one crash each; crashes whose
+    // minidump predates the window are left out; a re-send matches its BugCheck by dump name.
+    #[test]
+    fn wer_bluescreen_resends_collapse() {
+        let mut lines = Vec::new();
+        for h in 0..10 {
+            // Crash from August (before the window), re-sent in December.
+            lines.push(wer_bluescreen_line(
+                &day(12, h),
+                ["1a", "41792", "ffffb1bffad8aac0", "4000", "0"],
+                "080226-11375-01.dmp",
+            ));
+            // Crash from 2026-11-26 (in the window), re-sent in December.
+            lines.push(wer_bluescreen_line(
+                &day(12, h),
+                ["1a", "41792", "fffff8fa15801998", "8000", "0"],
+                "112626-9921-01.dmp",
+            ));
+        }
+        // Its BugCheck 1001, written at the boot after the crash.
+        lines.push(ev(
+            "2026-11-26T12:14:00Z",
+            "System",
+            "Microsoft-Windows-WER-SystemErrorReporting",
+            1001,
+            "Error",
+            &[
+                (
+                    "param1",
+                    "0x0000001a (0x0000000000041792, 0xfffff8fa15801998, 0x0000000000008000, 0x0000000000000000)",
+                ),
+                ("param2", "C:\\WINDOWS\\Minidump\\112626-9921-01.dmp"),
+            ],
+            "",
+        ));
+        // A fresh crash known only from WER.
+        lines.push(wer_bluescreen_line(
+            &day(5, 10),
+            ["139", "3", "ffffcd03530e7850", "ffffcd03530e77a8", "0"],
+            "120526-9625-01.dmp",
+        ));
+        let i = load(&[(model::KEY_EVENTS_JSONL, lines.join("\n"))], false);
+        let f = Facts::build(&i);
+        let codes: Vec<u32> = f.bsods.iter().map(|b| b.code).collect();
+        assert_eq!(codes, vec![0x1A, 0x139], "{:?}", f.bsods);
+        assert_eq!(f.bsods[0].source, "BugCheck 1001");
+        assert_eq!(f.bsods[1].time, Some(day(5, 10).parse().unwrap()));
+        assert_eq!(
+            (
+                f.wer_bluescreen_resent,
+                f.wer_bluescreen_old,
+                f.wer_bluescreen_dups
+            ),
+            (18, 1, 1)
+        );
+        let r = check_bsod(&i, &f);
+        assert!(r.title.starts_with("2 BSOD(s)"), "{}", r.title);
     }
 
     // (12) Memory Diagnostic classified by event id (offline: no message).

@@ -9,6 +9,8 @@
 //!   PowerButtonTimestamp), EventLog 6008, Kernel-Boot 20 (LastShutdownGood), and the
 //!   BugCheck 1001 / WER BlueScreen written once the dump was processed.
 
+use std::collections::BTreeSet;
+
 use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
 
@@ -133,6 +135,8 @@ pub fn span(events: &[Ev], lo: Timestamp, hi: Timestamp) -> &[Ev] {
 pub fn sessions(events: &[Ev], times: &[Timestamp], collected: Option<Timestamp>) -> Vec<Session> {
     let anchors = anchors(events);
     let mut out = Vec::new();
+    // Minidumps already attributed to a session (WER re-sends name them again later).
+    let mut claimed = BTreeSet::new();
     let first_time = times.first().copied().or(events.first().map(|e| e.time));
     // A leading session (started before the logs) if anything happened before the first boot
     // or the first boot reports how the previous session ended.
@@ -153,6 +157,7 @@ pub fn sessions(events: &[Ev], times: &[Timestamp], collected: Option<Timestamp>
                 Some(a0.boot),
                 anchors.get(1).map(|a| a.boot),
                 collected,
+                &mut claimed,
             ));
         }
     } else if !events.is_empty() || !times.is_empty() {
@@ -165,6 +170,7 @@ pub fn sessions(events: &[Ev], times: &[Timestamp], collected: Option<Timestamp>
             None,
             None,
             collected,
+            &mut claimed,
         ));
         return out;
     }
@@ -180,6 +186,7 @@ pub fn sessions(events: &[Ev], times: &[Timestamp], collected: Option<Timestamp>
             next,
             next2,
             collected,
+            &mut claimed,
         ));
     }
     out
@@ -236,6 +243,14 @@ fn anchors(events: &[Ev]) -> Vec<Anchor> {
     v
 }
 
+/// Minidump identity for de-duplication: the file name, case-insensitive.
+fn dump_key(path: &str) -> String {
+    path.rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_session(
     events: &[Ev],
@@ -246,6 +261,7 @@ fn build_session(
     next: Option<Timestamp>,
     next2: Option<Timestamp>,
     collected: Option<Timestamp>,
+    claimed: &mut BTreeSet<String>,
 ) -> Session {
     let lo = boot.unwrap_or(Timestamp::MIN);
     let hi = next.unwrap_or(Timestamp::MAX);
@@ -297,7 +313,18 @@ fn build_session(
                 }
                 Some(Kind::Wer) if bugcheck.is_none() => {
                     let w = classify::wer_report(e);
+                    // A re-sent report of an older crash (its minidump was already attributed
+                    // to an earlier session, or its name dates it well before this boot) says
+                    // nothing about this session.
+                    let resend = w.attached_dump.as_deref().is_some_and(|d| {
+                        claimed.contains(&dump_key(d))
+                            || crate::analysis::minidump_name_time(d).is_some_and(|t| {
+                                n.as_second().saturating_sub(t.as_second())
+                                    > crate::analysis::WER_RESEND_SECS
+                            })
+                    });
                     if w.is("BlueScreen")
+                        && !resend
                         && let Some(b) = classify::wer_bluescreen(&w)
                     {
                         bugcheck = Some(b);
@@ -305,6 +332,9 @@ fn build_session(
                 }
                 _ => {}
             }
+        }
+        if let Some(d) = bugcheck.as_ref().and_then(|b| b.dump.as_deref()) {
+            claimed.insert(dump_key(d));
         }
     }
 

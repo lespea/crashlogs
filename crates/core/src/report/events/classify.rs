@@ -280,6 +280,8 @@ pub fn bugcheck_from_1001(e: &Ev) -> Option<Bugcheck> {
 pub struct WerReport {
     pub event_name: String,
     pub p: Vec<String>,
+    /// The first `.dmp` among the attached files, if any.
+    pub attached_dump: Option<String>,
 }
 
 const WER_NAMES: &[&str] = &[
@@ -299,6 +301,19 @@ const WER_NAMES: &[&str] = &[
 ];
 
 pub fn wer_report(e: &Ev) -> WerReport {
+    let mut w = wer_report_fields(e);
+    w.attached_dump = e
+        .get("AttachedFiles")
+        .and_then(crate::analysis::wer_attached_dump)
+        .or_else(|| {
+            let low = e.message.to_ascii_lowercase();
+            let at = low.find("attached files:")?;
+            crate::analysis::wer_attached_dump(e.message.get(at..)?)
+        });
+    w
+}
+
+fn wer_report_fields(e: &Ev) -> WerReport {
     // Named form (newer builds): EventName, P1..P10.
     if let Some(n) = e.get("EventName") {
         let p = (1..=10)
@@ -307,6 +322,7 @@ pub fn wer_report(e: &Ev) -> WerReport {
         return WerReport {
             event_name: n.to_string(),
             p,
+            ..WerReport::default()
         };
     }
     // Positional: bucket, bucket type, event name, response, cab id, P1..P10.
@@ -322,6 +338,7 @@ pub fn wer_report(e: &Ev) -> WerReport {
             p: (0..10)
                 .map(|k| e.pos(i + 3 + k).unwrap_or("").to_string())
                 .collect(),
+            ..WerReport::default()
         },
         None => {
             let name = e
@@ -333,6 +350,7 @@ pub fn wer_report(e: &Ev) -> WerReport {
             WerReport {
                 event_name: name,
                 p,
+                ..WerReport::default()
             }
         }
     }
@@ -360,17 +378,16 @@ pub fn lke_code(w: &WerReport) -> Option<u32> {
     u32::from_str_radix(t, 16).ok().filter(|&c| c != 0)
 }
 
-/// BlueScreen via WER: P3 = stop code.
+/// BlueScreen via WER (either signature layout, see
+/// [`wer_bluescreen_sig`](crate::analysis::wer_bluescreen_sig)).
 pub fn wer_bluescreen(w: &WerReport) -> Option<Bugcheck> {
-    let (code, _) = crate::analysis::parse_bugcheck_text(w.p(3))?;
-    let params = (4..=7)
-        .map(|i| w.p(i).to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let p: Vec<&str> = (1..=8).map(|i| w.p(i)).collect();
+    let (code, params) = crate::analysis::wer_bluescreen_sig(&p)?;
+    let params = params.into_iter().filter(|s| !s.is_empty()).collect();
     Some(Bugcheck {
         code,
         params,
-        dump: None,
+        dump: w.attached_dump.clone(),
     })
 }
 

@@ -427,6 +427,58 @@ fn power_button_and_crash_during_shutdown() {
     assert_eq!(s[0].state_at_end, Some("shutting down"));
 }
 
+// A WER BlueScreen re-send of a minidump already attributed to an earlier session must not
+// turn a later hard reset into a second BSOD.
+#[test]
+fn wer_resend_does_not_reattach_dump() {
+    let dump = "C:\\WINDOWS\\Minidump\\112526-10859-01.dmp";
+    let wer = |time: &str| {
+        ev(
+            time,
+            "Windows Error Reporting",
+            1001,
+            4,
+            &[
+                ("EventName", "BlueScreen"),
+                ("P1", "13a"),
+                ("P2", "17"),
+                ("P3", "ffffba886d000340"),
+                ("P4", "ffffba88d793b0f0"),
+                ("P5", "0"),
+                ("P6", "10_0_26200"),
+                ("AttachedFiles", &format!("\\\\?\\{dump}")),
+            ],
+        )
+    };
+    let mut v = boot("2026-11-25T08:00:00Z");
+    v.extend(boot("2026-11-25T22:12:00Z"));
+    v.push(kp41("2026-11-25T22:12:03Z", "314", "0", "0"));
+    v.push(ev(
+        "2026-11-25T22:12:44Z",
+        "Microsoft-Windows-WER-SystemErrorReporting",
+        1001,
+        2,
+        &[
+            (
+                "param1",
+                "0x0000013a (0x0000000000000017, 0xffffba886d000340, 0xffffba88d793b0f0, 0x0000000000000000)",
+            ),
+            ("param2", dump),
+        ],
+    ));
+    v.push(wer("2026-11-25T22:13:00Z"));
+    // Next day: a hard reset, and WER re-sends the queued report after the boot.
+    v.extend(boot("2026-11-26T12:13:00Z"));
+    v.push(kp41("2026-11-26T12:13:03Z", "0", "0", "0"));
+    v.push(wer("2026-11-26T12:14:00Z"));
+    let l = loaded(v);
+    let s = sessions::sessions(&l.events, &l.times, None);
+    assert_eq!(s[0].end_kind, EndKind::Bsod, "{:?}", s[0]);
+    assert_eq!(s[0].bugcheck_code, Some(0x13A));
+    assert_eq!(s[1].end_kind, EndKind::HardReset, "{:?}", s[1]);
+    assert_eq!(s[1].bugcheck_code, None);
+}
+
 #[test]
 fn whea_decoding_and_pattern() {
     assert_eq!(classify::mca_class(0x0E0B), "Bus/Interconnect");
@@ -534,6 +586,37 @@ fn wer_reports_positional_and_named() {
     let b = classify::wer_bluescreen(&w).unwrap();
     assert_eq!(b.code, 0x124);
     assert_eq!(b.params, vec!["0", "ffffd00000000000"]);
+
+    // Windows 10/11 layout: P1 = stop code, P2..P5 = parameters, P6 = OS version.
+    let e = ev(
+        "2026-12-12T04:47:04Z",
+        "Windows Error Reporting",
+        1001,
+        4,
+        &[
+            ("EventName", "BlueScreen"),
+            ("P1", "1a"),
+            ("P2", "41792"),
+            ("P3", "ffffb1bffad8aac0"),
+            ("P4", "4000"),
+            ("P5", "0"),
+            ("P6", "10_0_26200"),
+            ("P7", "0_0"),
+            ("P8", "768_1"),
+            (
+                "AttachedFiles",
+                "\\\\?\\C:\\WINDOWS\\Minidump\\080226-11375-01.dmp\r\n\\\\?\\C:\\WINDOWS\\SystemTemp\\WER-11375-0.sysdata.xml",
+            ),
+        ],
+    );
+    let w = classify::wer_report(&e);
+    let b = classify::wer_bluescreen(&w).unwrap();
+    assert_eq!(b.code, 0x1A);
+    assert_eq!(b.params, vec!["41792", "ffffb1bffad8aac0", "4000", "0"]);
+    assert_eq!(
+        b.dump.as_deref(),
+        Some("C:\\WINDOWS\\Minidump\\080226-11375-01.dmp")
+    );
 }
 
 #[test]
