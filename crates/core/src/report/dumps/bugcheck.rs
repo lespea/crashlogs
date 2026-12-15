@@ -2,7 +2,7 @@
 //! decoding, and which parameters hold code addresses (for "probably caused by").
 //!
 //! Source: Microsoft's "Bug Check Code Reference"
-//! (https://learn.microsoft.com/windows-hardware/drivers/debugger/bug-check-code-reference2)
+//! (<https://learn.microsoft.com/windows-hardware/drivers/debugger/bug-check-code-reference2>)
 //! and the per-code pages linked from it; the cause notes are the usual field experience
 //! summarised (they are hints for a human, not proof).
 

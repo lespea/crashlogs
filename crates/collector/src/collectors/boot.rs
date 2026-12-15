@@ -7,15 +7,15 @@
 //! Nothing here may modify the target: every tool is run in a query/read-only form.
 //!
 //! Three collectors:
-//! - [`BootFiles`] (both modes): Startup Repair logs (+ parsed [`SrtTrail`]), ntbtlog,
+//! - `BootFiles` (both modes): Startup Repair logs (+ parsed [`SrtTrail`]), ntbtlog,
 //!   Panther setup logs, `bootstat.dat`/registry hive metadata, `ReAgent.xml`.
-//! - [`BootConfig`] (both modes): `bcdedit /enum all /v`; offline also the target's own
+//! - `BootConfig` (both modes): `bcdedit /enum all /v`; offline also the target's own
 //!   `Boot\BCD` via `bcdedit /store` on a temporary COPY of the hive (never the original);
 //!   `reagentc /info` live only.
-//! - [`DiskCheck`] (not with `--lite`; only when the target root is a drive root `X:\`):
+//! - `DiskCheck` (not with `--lite`; only when the target root is a drive root `X:\`):
 //!   `fsutil dirty query X:`, `fsutil repair state X:` and a read-only `chkdsk X:` (no
 //!   switches), all into [`CHKDSK_SCAN_TXT`] in `===== <command> =====` sections. `chkdsk /scan`
-//!   is deliberately NOT used: it repairs online by default (see [`disk_check_commands`]).
+//!   is deliberately NOT used: it repairs online by default (see `disk_check_commands`).
 //!
 //! `boot/bootstat.json` ([`BOOTSTAT_JSON`]) is a JSON array of `FileInventoryEntry`, one per
 //! path checked: `<windows>\bootstat.dat`, then for each hive in [`HIVES`]
@@ -856,7 +856,7 @@ fn drive_root_letter(p: &Path) -> Option<char> {
     comps.all(|c| c == Component::CurDir).then_some(letter)
 }
 
-/// One command of [`DiskCheck`].
+/// One command of `DiskCheck`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DiskCommand {
     program: &'static str,

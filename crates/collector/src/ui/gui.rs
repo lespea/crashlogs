@@ -6,7 +6,7 @@
 //!
 //! Re-entrancy: the window state lives in a thread-local `RefCell` and is only ever borrowed
 //! with `try_borrow_mut` (a nested message loop, e.g. the MessageBox, simply skips work).
-//! Windows are destroyed only from the posted [`WM_APP_CLOSE`], never while borrowed.
+//! Windows are destroyed only from the posted `WM_APP_CLOSE`, never while borrowed.
 
 use std::cell::RefCell;
 use std::ffi::c_void;

@@ -10,7 +10,7 @@
 //! - `Registry and services` (both modes): typed `registry/*.json`, `services.json`,
 //!   `installed_programs.json`, `pending_reboot.json`, and offline with `--lite` also
 //!   `hotfixes.json` from the CBS package list. Offline the target's SYSTEM/SOFTWARE hives
-//!   (+ `.LOG1/.LOG2`) are copied to a scratch dir OUTSIDE staging (see [`hive_scratch_dir`];
+//!   (+ `.LOG1/.LOG2`) are copied to a scratch dir OUTSIDE staging (see `hive_scratch_dir`;
 //!   SYSTEM holds the boot key, so a copy must never reach the archive), loaded privately
 //!   with `RegLoadAppKeyW`, and unloaded + deleted on every exit path (error, panic,
 //!   cancellation). The target's own hive files are only ever read. No PowerShell offline.

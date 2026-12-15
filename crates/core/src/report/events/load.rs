@@ -507,7 +507,7 @@ fn scalar(v: &Value) -> Option<String> {
     }
 }
 
-/// Cut to [`MAX_VALUE_CHARS`] on a char boundary.
+/// Cut to `MAX_VALUE_CHARS` on a char boundary.
 pub fn cap_value(mut s: String) -> String {
     if s.len() > MAX_VALUE_CHARS
         && let Some((i, _)) = s.char_indices().nth(MAX_VALUE_CHARS)

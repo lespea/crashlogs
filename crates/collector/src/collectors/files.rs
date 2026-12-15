@@ -19,7 +19,7 @@
 //! Copy order (the staging dir has a global byte budget, see `Ctx::copy_capped`): minidumps,
 //! then LiveKernelReports, then WER report files and dumps, then profile CrashDumps. "Crash
 //! dumps" and "Windows Error Reporting" run in parallel threads, so WER scans first and then
-//! waits (bounded, [`ORDER_MAX_WAIT`]) on a per-run [`DumpOrder`] before copying.
+//! waits (bounded, `ORDER_MAX_WAIT`) on a per-run `DumpOrder` before copying.
 //!
 //! Every copy uses a hard head cap (the area's per-file cap), so a file that grows between the
 //! directory scan and the copy (a dump still being written) cannot blow past it; the inventory
@@ -417,7 +417,7 @@ impl Collector for Wer {
         Duration::from_secs(30)
     }
 
-    /// Up to [`ORDER_MAX_WAIT`] waiting for "Crash dumps", then its own copying.
+    /// Up to `ORDER_MAX_WAIT` waiting for "Crash dumps", then its own copying.
     fn budget(&self) -> Duration {
         ORDER_MAX_WAIT + Duration::from_secs(900)
     }
@@ -477,7 +477,7 @@ impl Collector for Wer {
     }
 }
 
-/// WER's side of [`DumpOrder`]: waits until one shared deadline, then stops waiting.
+/// WER's side of `DumpOrder`: waits until one shared deadline, then stops waiting.
 struct Gate<'a> {
     order: &'a DumpOrder,
     deadline: Instant,

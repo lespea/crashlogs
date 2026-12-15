@@ -5,7 +5,7 @@
 //! Layouts: Microsoft docs for `minidumpapiset.h` (MINIDUMP_HEADER, MINIDUMP_DIRECTORY,
 //! MINIDUMP_MODULE_LIST / MINIDUMP_MODULE (108 bytes, packed 4), VS_FIXEDFILEINFO,
 //! MINIDUMP_STRING, MINIDUMP_EXCEPTION_STREAM, MINIDUMP_SYSTEM_INFO, MINIDUMP_MISC_INFO),
-//! https://learn.microsoft.com/windows/win32/api/minidumpapiset/
+//! <https://learn.microsoft.com/windows/win32/api/minidumpapiset/>
 
 use serde::Serialize;
 

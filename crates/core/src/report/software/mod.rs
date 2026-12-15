@@ -4,7 +4,7 @@
 //! (CBS/DISM/Panther/updates), boot log / Startup Repair / WinRE, and whether crash dumps can
 //! be written at all.
 //!
-//! Each part lives in its own module and appends to one [`Out`]; a part that panics is
+//! Each part lives in its own module and appends to one `Out`; a part that panics is
 //! reported in the chapter and does not take the others down.
 
 use std::fmt::Write as _;

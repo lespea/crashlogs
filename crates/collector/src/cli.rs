@@ -53,7 +53,7 @@ pub struct Cli {
     /// (hidden) Play a scripted fake run in the window (collects nothing), to check the layout.
     #[arg(long, hide = true)]
     pub gui_demo: bool,
-    /// (hidden) With --gui-demo: save window captures as <PATH>-1.png, <PATH>-2.png, ...
+    /// (hidden) With --gui-demo: save window captures as `<PATH>-1.png`, `<PATH>-2.png`, ...
     #[arg(long, hide = true, value_name = "PATH", requires = "gui_demo")]
     pub gui_screenshot: Option<PathBuf>,
     /// (hidden) How many collectors may run at once.

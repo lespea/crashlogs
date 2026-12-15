@@ -13,13 +13,13 @@
 //!   [`MAX_PER_KEY`] newest events per (provider, event id).
 //!
 //! Robustness:
-//! - Every `EVT_HANDLE` lives in an [`EvtHandle`] (closed on drop).
+//! - Every `EVT_HANDLE` lives in an `EvtHandle` (closed on drop).
 //! - Nothing here panics on bad input: unparsable records are counted and skipped, and the
-//!   per-event work (render / XML parse / convert) runs under `catch_unwind` ([`Isolation`]),
+//!   per-event work (render / XML parse / convert) runs under `catch_unwind` (`Isolation`),
 //!   so even a bug triggered by one odd event only skips that event.
-//! - String cutting is char-boundary safe ([`char_prefix`], [`floor_char_boundary`]).
+//! - String cutting is char-boundary safe (`char_prefix`, `floor_char_boundary`).
 //! - Both collectors stop at a soft deadline [`SOFT_DEADLINE_MARGIN`] before their budget
-//!   ([`Stopper`]) and still write what they have, noted as [`PARTIAL_NOTE`].
+//!   (`Stopper`) and still write what they have, noted as [`PARTIAL_NOTE`].
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1886,7 +1886,7 @@ fn local_attr(name: &str) -> String {
 /// Decode the five named XML entities and numeric character references; anything else
 /// (unknown or unterminated entities) is kept literally. Every slice index is a char
 /// boundary: `&` and `;` are ASCII, and the entity search window is cut with
-/// [`floor_char_boundary`] (a fixed byte cut used to panic on text like `R&amp;D 工具`).
+/// `floor_char_boundary` (a fixed byte cut used to panic on text like `R&amp;D 工具`).
 fn decode_entities(s: &str) -> Cow<'_, str> {
     if !s.contains('&') {
         return Cow::Borrowed(s);

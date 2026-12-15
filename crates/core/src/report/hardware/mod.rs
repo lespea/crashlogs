@@ -1,10 +1,10 @@
 //! Report section "Hardware and power": SMART, SMBIOS memory, CPU/RAM/overclock signals, WHEA
 //! details, sensors, HWiNFO logs, stress tests, powercfg energy/sleepstudy, thermal.
 //!
-//! Submodules: [`platform`] (identity + CPU/RAM knowledge rules), [`whea`] (WHEA/MCA decode,
-//! 0x124, memory diagnostic), [`storage`] (SMART, volumes), [`sensors`] (sampler + HWiNFO
-//! logs), [`stress`] (stability tests), [`power`] (Kernel-Power 41, thermal, powercfg).
-//! [`synthesize`] combines their facts into the strongest findings and a "what to try" list.
+//! Submodules: `platform` (identity + CPU/RAM knowledge rules), `whea` (WHEA/MCA decode,
+//! 0x124, memory diagnostic), `storage` (SMART, volumes), `sensors` (sampler + HWiNFO
+//! logs), `stress` (stability tests), `power` (Kernel-Power 41, thermal, powercfg).
+//! `synthesize` combines their facts into the strongest findings and a "what to try" list.
 
 use std::fmt::Write as _;
 

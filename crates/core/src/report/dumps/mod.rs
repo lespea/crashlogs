@@ -2,12 +2,12 @@
 //! crash dumps (profile CrashDumps, WER report dumps) and WER `Report.wer` files.
 //!
 //! Everything is parsed offline from the dump bytes (no symbols, no network):
-//! - [`kernel`]: parses DUMP_HEADER64/32 + TRIAGE_DUMP (driver list, unloaded drivers, saved stack).
-//! - [`cause`]: "probably caused by" by mapping bugcheck code addresses and stack values into
+//! - `kernel`: parses DUMP_HEADER64/32 + TRIAGE_DUMP (driver list, unloaded drivers, saved stack).
+//! - `cause`: "probably caused by" by mapping bugcheck code addresses and stack values into
 //!   driver ranges.
-//! - [`bugcheck`]: stop code knowledge table and parameter decoding.
-//! - [`user`]: user-mode MDMP (exception, faulting module).
-//! - [`wer`]: the Report.wer parser.
+//! - `bugcheck`: stop code knowledge table and parameter decoding.
+//! - `user`: user-mode MDMP (exception, faulting module).
+//! - `wer`: the Report.wer parser.
 //!
 //! Files are sniffed by signature, not by folder, so a kernel dump inside a WER report or a
 //! user dump with an odd extension are still handled.
