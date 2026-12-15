@@ -1,4 +1,4 @@
-//! Stability tests: every `stress/*-stress.txt` (format and parser in `crate::stress`) →
+//! Stability tests: every `stress/*-stress.txt` (format and parser in `crate::formats::stress`) →
 //! result, phases, errors per phase / logical CPU, WHEA during the test, crash during the test.
 
 use std::collections::BTreeMap;
@@ -76,7 +76,7 @@ fn failed_cpus(end: &str) -> Vec<(String, usize)> {
 }
 
 pub fn parse_run(file: &str, text: &str, events: &[Ev]) -> StressRun {
-    let f = crate::stress::parse(text);
+    let f = crate::formats::stress::parse(text);
     let mut r = StressRun {
         file: file.to_string(),
         started: f.started_time(),
@@ -184,7 +184,7 @@ pub fn run(a: &Archive, events: &[Ev], p: &Platform, out: &mut Out) -> (StressFa
     for f in &files {
         let Some(text) = a
             .read_capped(f, 4 << 20)
-            .map(|b| crate::ctx::decode_text(&b))
+            .map(|b| crate::text::decode_text(&b))
         else {
             continue;
         };

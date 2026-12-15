@@ -1,8 +1,8 @@
 //! Checks → `SUMMARY.txt` (human-readable, first file in the archive) + `summary.json`.
 //!
-//! Runs after all collectors, isolated like one (scope "analysis"). Reads only staged files
-//! (paths in `crate::model`, plus a few defined below until they move there) plus
-//! `ctx.detection` and the manifest-so-far.
+//! The collector runs it after all collectors, isolated like one (scope "analysis"), through
+//! [`summarize`]. Reads only staged files (paths in `crate::model`, plus a few defined below
+//! until they move there) plus the run facts in [`Env`] (detection, manifest-so-far).
 //!
 //! Structure:
 //! - [`Inputs::load`] reads every staged file through a closure (so tests can feed fixtures)
@@ -13,7 +13,7 @@
 //! - [`suspects`] ranks likely causes from the same facts (rules-based, conservative).
 //! - [`render_text`] produces the ASCII SUMMARY.txt; the [`Summary`] itself is summary.json.
 //!
-//! Only an I/O error writing SUMMARY.txt makes [`run`] return `Err`.
+//! Never fails: a panic becomes a SUMMARY.txt that says so ([`Summarized::panic`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{self, AssertUnwindSafe};
@@ -23,12 +23,12 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
-use crate::collectors::hwinfo::HwinfoSummary;
-use crate::collectors::smbios::{MemoryDevice, SmbiosInfo, volts};
-use crate::ctx::{Ctx, decode_text};
-use crate::model::{self, Manifest, SUMMARY_JSON, SUMMARY_TXT, Status as CollectorStatus};
-use crate::sensors::SamplerSummary;
-use crate::stress::StressFile;
+use crate::formats::hwinfo::HwinfoSummary;
+use crate::formats::sensors::SamplerSummary;
+use crate::formats::smbios::{MemoryDevice, SmbiosInfo, volts};
+use crate::formats::stress::StressFile;
+use crate::model::{self, Status as CollectorStatus};
+use crate::text::decode_text;
 
 pub use crate::model::{
     REAGENT_XML, REG_COMPUTER_NAME_JSON, SRT_SESSIONS_JSON, WER_INVENTORY_JSON,
@@ -43,31 +43,43 @@ const WIDTH: usize = 100;
 // Entry point
 // =============================================================================================
 
-pub fn run(ctx: &Ctx, manifest: &Manifest) -> anyhow::Result<()> {
-    let env = Env::from_ctx(ctx, manifest);
-    let staging = ctx.staging.clone();
-    let read = move |rel: &str| std::fs::read(staging.join(rel.replace('/', "\\"))).ok();
-    let target_root = ctx.target.root();
+/// What [`summarize`] produced.
+pub struct Summarized {
+    /// SUMMARY.txt (a short error text when the analysis panicked).
+    pub text: String,
+    /// summary.json; `None` when the analysis panicked.
+    pub json: Option<Vec<u8>>,
+    /// The panic message, when the analysis panicked.
+    pub panic: Option<String>,
+}
 
+/// Run every check on the staged files (`read` gets a file by its archive-relative path) and
+/// render SUMMARY.txt + summary.json. A panic in the analysis is caught and turned into a
+/// short SUMMARY.txt that says so. `target_free` = free/total bytes of the target volume.
+pub fn summarize(
+    env: Env,
+    read: &dyn Fn(&str) -> Option<Vec<u8>>,
+    target_free: Option<(u64, u64)>,
+) -> Summarized {
     let built = panic::catch_unwind(AssertUnwindSafe(|| {
-        let mut inputs = Inputs::load(env.clone(), &read);
-        inputs.target_free = disk_free(&target_root);
+        let mut inputs = Inputs::load(env.clone(), read);
+        inputs.target_free = target_free;
         analyze(&inputs)
     }));
-    let (text, json) = match built {
-        Ok(summary) => (
-            render_text(&summary),
-            serde_json::to_vec_pretty(&summary).ok(),
-        ),
+    match built {
+        Ok(summary) => Summarized {
+            text: render_text(&summary),
+            json: serde_json::to_vec_pretty(&summary).ok(),
+            panic: None,
+        },
         Err(p) => {
             let msg = p
                 .downcast_ref::<&str>()
                 .map(|s| s.to_string())
                 .or_else(|| p.downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "panic".into());
-            ctx.log(format!("analysis panicked: {msg}"));
-            (
-                format!(
+            Summarized {
+                text: format!(
                     "CRASHLOGS SUMMARY - crashlogs {}\n\nANALYSIS INTERNAL ERROR: {}\nHost: {}\n\
                      Mode: {} ({})\nThe raw data is still in this archive.\n",
                     env.tool_version,
@@ -76,35 +88,11 @@ pub fn run(ctx: &Ctx, manifest: &Manifest) -> anyhow::Result<()> {
                     ascii(&env.mode),
                     ascii(&env.mode_reason)
                 ),
-                None,
-            )
-        }
-    };
-    ctx.write_text(SUMMARY_TXT, &text)?;
-    let json = json.unwrap_or_else(|| b"{\"error\":\"analysis failed\"}".to_vec());
-    match ctx.path(SUMMARY_JSON) {
-        Ok(p) => {
-            if let Err(e) = std::fs::write(&p, json) {
-                ctx.log(format!("writing summary.json failed: {e}"));
+                json: None,
+                panic: Some(msg),
             }
         }
-        Err(e) => ctx.log(format!("summary.json path failed: {e:#}")),
     }
-    Ok(())
-}
-
-/// Free / total bytes of the volume holding `root` (best effort).
-fn disk_free(root: &std::path::Path) -> Option<(u64, u64)> {
-    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-    use windows::core::HSTRING;
-    let mut avail = 0u64;
-    let mut total = 0u64;
-    let mut free = 0u64;
-    let path = HSTRING::from(root.to_string_lossy().as_ref());
-    // SAFETY: out-pointers reference live locals.
-    unsafe { GetDiskFreeSpaceExW(&path, Some(&mut avail), Some(&mut total), Some(&mut free)) }
-        .ok()?;
-    (total > 0).then_some((free, total))
 }
 
 // =============================================================================================
@@ -250,45 +238,8 @@ pub struct Env {
     pub collectors: Vec<CollectorInfo>,
 }
 
-impl Env {
-    pub fn from_ctx(ctx: &Ctx, m: &Manifest) -> Env {
-        Env {
-            tool_version: m.version.clone(),
-            host: if m.host.is_empty() {
-                ctx.hostname.clone()
-            } else {
-                m.host.clone()
-            },
-            offline: ctx.target.is_offline(),
-            mode: ctx.target.describe(),
-            mode_reason: ctx.detection.reason.clone(),
-            detection_error: ctx.detection.error.clone(),
-            other_candidates: ctx
-                .detection
-                .other_candidates
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect(),
-            elevated: ctx.elevated,
-            winpe: ctx.winpe,
-            days: ctx.days,
-            now: Timestamp::now(),
-            cutoff: ctx.since.cutoff,
-            collectors: m
-                .collectors
-                .iter()
-                .map(|c| CollectorInfo {
-                    name: c.name.clone(),
-                    status: collector_status_name(c.status).into(),
-                    error: c.error.clone(),
-                    warnings: c.warnings.clone(),
-                })
-                .collect(),
-        }
-    }
-}
-
-fn collector_status_name(s: CollectorStatus) -> &'static str {
+/// Status name as used in summary.json.
+pub fn collector_status_name(s: CollectorStatus) -> &'static str {
     match s {
         CollectorStatus::Ok => "ok",
         CollectorStatus::Warn => "warn",
@@ -894,7 +845,7 @@ fn load_stress(ld: &Loader<'_>) -> In<Vec<(String, StressFile)>> {
         .into_iter()
         .filter_map(|n| {
             let t = ld.text(&format!("{}/{n}", model::STRESS_DIR), false).ok()?;
-            Some((n, crate::stress::parse(&t)))
+            Some((n, crate::formats::stress::parse(&t)))
         })
         .collect())
 }
@@ -6870,7 +6821,7 @@ fn wrap(out: &mut String, text: &str, first: &str, cont: &str) {
 }
 
 /// Plain ASCII: common symbols transliterated, control chars → space, the rest → `?`.
-fn ascii(s: &str) -> String {
+pub fn ascii(s: &str) -> String {
     let mut o = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -7425,12 +7376,13 @@ mod tests {
 
     #[test]
     fn cancelled_stress_test_is_not_a_crash() {
-        let s = crate::stress::parse(
+        let s = crate::formats::stress::parse(
             "STARTED 2026-12-13T10:00:00Z\nPHASE memory START 2026-12-13T10:00:01Z\n\
              FINISHED 2026-12-13T10:01:00Z RESULT: CANCELLED (window closed or Ctrl+C)\n",
         );
         assert_eq!(stress_class(&s), StressClass::Cancelled);
-        let s = crate::stress::parse("STARTED 2026-12-13T10:00:00Z\nPHASE memory START x\n");
+        let s =
+            crate::formats::stress::parse("STARTED 2026-12-13T10:00:00Z\nPHASE memory START x\n");
         assert_eq!(stress_class(&s), StressClass::Unfinished);
     }
 
@@ -8481,9 +8433,6 @@ mod tests {
 
     #[test]
     fn end_to_end_writes_summary() {
-        use crate::model::{CollectorEntry, Options, Totals};
-        use crate::target::{Detection, Target};
-        let ctx = crate::ctx::tests::test_ctx("analysis");
         let mut files: BTreeMap<&str, String> = BTreeMap::new();
         for (rel, content) in whea_files().into_iter().chain(boot_files()) {
             // Both scenarios have events: merge them; other files: boot scenario wins.
@@ -8497,64 +8446,26 @@ mod tests {
                 }
             }
         }
-        for (rel, content) in files {
-            let p = ctx.staging.join(rel.replace('/', "\\"));
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(&p, content).unwrap();
-        }
-        let manifest = Manifest {
-            tool: "crashlogs".into(),
-            version: "0.1.0".into(),
-            args: vec![],
-            host: "E2EHOST".into(),
-            elevated: false,
-            started: NOW.into(),
-            finished: String::new(),
-            duration_ms: 0,
-            detection: Detection {
-                target: Target::Live,
-                reason: "test".into(),
-                other_candidates: vec![],
-                winpe: false,
-                error: None,
-            },
-            options: Options::default(),
-            output_dir: String::new(),
-            output_dir_reason: String::new(),
-            collectors: vec![CollectorEntry {
-                name: "Event logs".into(),
-                status: CollectorStatus::Timeout,
-                duration_ms: 1,
-                notes: vec![],
-                warnings: vec![],
-                error: Some("timed out after 300s".into()),
-                files: vec![],
-            }],
-            analysis: None,
-            totals: Totals::default(),
-        };
-        run(&ctx.scoped("analysis"), &manifest).unwrap();
-        let text = std::fs::read_to_string(ctx.staging.join(SUMMARY_TXT)).unwrap();
+        let mut e = env(false);
+        e.host = "E2EHOST".into();
+        e.collectors[0].status = "timeout".into();
+        e.collectors[0].error = Some("timed out after 300s".into());
+        let read = |rel: &str| files.get(rel).map(|c| c.clone().into_bytes());
+        let out = summarize(e, &read, None);
+        assert!(out.panic.is_none());
+        let text = out.text;
         assert_ascii_and_sections(&text);
         assert!(text.contains("Host:       E2EHOST"));
         assert!(text.contains("[timeout] Event logs: timed out after 300s"));
         assert!(text.contains("[BAD]  Startup Repair failed"));
         assert!(text.contains("WHEA_UNCORRECTABLE_ERROR"));
-        let json: Value =
-            serde_json::from_str(&std::fs::read_to_string(ctx.staging.join(SUMMARY_JSON)).unwrap())
-                .unwrap();
+        let json: Value = serde_json::from_slice(&out.json.unwrap()).unwrap();
         assert_eq!(json["sections"].as_array().map(Vec::len), Some(8));
         assert!(
             json["top_suspects"]
                 .as_array()
                 .is_some_and(|a| !a.is_empty())
         );
-        assert!(
-            ctx.files_of("analysis")
-                .iter()
-                .any(|f| f.path == SUMMARY_TXT)
-        );
-        let _ = std::fs::remove_dir_all(&ctx.staging);
     }
 
     // ---- review regressions ---------------------------------------------------------------------
@@ -8746,8 +8657,8 @@ mod tests {
     /// SMBIOS: voltage/speed evidence lines, voltage-only EXPO detection, offline fallback.
     #[test]
     fn memory_smbios_evidence() {
-        let raw = crate::collectors::smbios::tests::sample_raw();
-        let info = crate::collectors::smbios::parse_raw_smbios(&raw).unwrap();
+        let raw = crate::formats::smbios::tests::sample_raw();
+        let info = crate::formats::smbios::parse_raw_smbios(&raw).unwrap();
         let smbios = serde_json::to_string(&info).unwrap();
 
         // Offline: no CIM, the SMBIOS table alone gives the modules and the EXPO evidence.
@@ -9764,7 +9675,7 @@ mod tests {
     fn stress_fail_and_pass() {
         let fail = format!(
             "{STRESS_HEAD}ERROR memory: thread 1, CPU 2, x\nPHASE memory END FAIL 1.0s, 1 error(s)\nCAUSE memory\nVERDICT {}\nFINISHED 2026-12-10T08:10:00Z RESULT: FAIL\n",
-            crate::stress::MEMORY_VERDICT
+            crate::formats::stress::MEMORY_VERDICT
         );
         let s = analyze(&stress_inputs(&[("crashlogs-a-stress.txt", fail)], &[]));
         let c = find(&s, "hw.stress");

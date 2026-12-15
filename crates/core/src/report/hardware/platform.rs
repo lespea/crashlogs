@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::Out;
 use super::util::{gs, gu, json_rows, parse_time, table};
-use crate::collectors::smbios::SmbiosInfo;
+use crate::formats::smbios::SmbiosInfo;
 use crate::model::{REG_BIOS_JSON, SMBIOS_MEMORY_JSON, SYSTEMINFO_TXT, cim_path};
 use crate::report::{Archive, Finding, Severity};
 

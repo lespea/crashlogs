@@ -110,10 +110,19 @@ and logs is written instead.
 
 ## Building
 
+A Cargo workspace (all dependency versions are in the root `Cargo.toml`):
+
+- `crates/core` (`crashlogs-core`): archive format, data model, parsers, analysis, REPORT.md.
+  Cross-platform.
+- `crates/collector` (`crashlogs.exe`): the collector. Windows only; elsewhere it builds to a
+  stub that says so, so `cargo clippy/test --workspace` work on Linux/macOS too.
+- `crates/report` (`crashlogs-report`): analyses an archive on any platform.
+
 ```
-cargo build --release
+cargo build --release                       # on Windows: both exes
+cargo build --release -p crashlogs-report   # anywhere: just the analyser
 ```
 
-`.cargo/config.toml` statically links the MSVC runtime, so the exe has no VC++ redistributable
+`.cargo/config.toml` statically links the MSVC runtime, so the exes have no VC++ redistributable
 dependency. The embedded manifest requires admin. To make a build for testing without
 elevation, set `CRASHLOGS_NO_MANIFEST=1` and use a separate `CARGO_TARGET_DIR`.

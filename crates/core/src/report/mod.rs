@@ -34,8 +34,8 @@ use jiff::Timestamp;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::ctx::decode_text;
 use crate::model::Manifest;
+use crate::text::decode_text;
 
 pub mod dumps;
 pub mod events;
@@ -197,9 +197,10 @@ impl Archive {
         Ok(a)
     }
 
-    /// Absolute path of `rel` (may not exist).
+    /// Absolute path of `rel` (may not exist), with the platform's separators.
     pub fn path(&self, rel: &str) -> PathBuf {
-        self.root.join(rel.replace('/', "\\"))
+        rel.split('/')
+            .fold(self.root.clone(), |p, part| p.join(part))
     }
 
     pub fn exists(&self, rel: &str) -> bool {
@@ -508,7 +509,7 @@ pub(crate) mod test_util {
         }
         /// Write `rel` (with `/`) relative to the archive root.
         pub fn put(&self, rel: &str, data: impl AsRef<[u8]>) -> &Self {
-            let p = self.0.join(rel.replace('/', "\\"));
+            let p = rel.split('/').fold(self.0.clone(), |p, part| p.join(part));
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, data).unwrap();
             self

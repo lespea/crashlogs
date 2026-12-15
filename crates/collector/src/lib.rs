@@ -2,6 +2,10 @@
 //!
 //! The binary (`main.rs`) is a thin CLI over this library; making the modules a library
 //! keeps the shared API "used" (no dead-code noise while modules are stubs) and testable.
+//!
+//! Windows only: on other platforms this library is empty (the binary only prints a notice),
+//! so the workspace still builds and tests there.
+#![cfg(windows)]
 
 // Output that never panics. `println!`/`eprintln!` panic when the console or pipe is gone
 // (e.g. the window was closed, or output piped into something that exited); a panic in the
@@ -36,13 +40,13 @@ macro_rules! errln {
     };
 }
 
+// The cross-platform part, under the paths the collector code has always used.
+pub use crashlogs_core::{archive, model, report};
+
 pub mod analysis;
-pub mod archive;
 pub mod cli;
 pub mod collectors;
 pub mod ctx;
-pub mod model;
-pub mod report;
 pub mod runner;
 pub mod sensors;
 pub mod stress;

@@ -95,10 +95,7 @@ pub const PARTIAL_NOTE: &str = "partial: stopped at soft deadline";
 /// often unreadable, and a circular log's newest records can be anywhere in the file).
 pub const MAX_RAW_EVTX_BYTES: u64 = 1024 * MB;
 
-/// Stack of the offline parser thread. A corrupt .evtx could make the `evtx` crate recurse
-/// deeply; a stack overflow cannot be caught and would kill the whole process. Only reserved
-/// address space: pages are committed as they are used.
-pub const PARSER_STACK_BYTES: usize = 256 * 1024 * 1024;
+pub use crashlogs_core::formats::PARSER_STACK_BYTES;
 
 /// Longest XML entity we decode (`&#x10FFFF;` is 10 bytes).
 const MAX_ENTITY_BYTES: usize = 12;

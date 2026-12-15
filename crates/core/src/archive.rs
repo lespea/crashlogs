@@ -28,8 +28,8 @@ use std::time::SystemTime;
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use crate::ctx::{human_bytes, open_shared};
 use crate::model::{self, FINAL_ENTRIES};
+use crate::text::{human_bytes, open_shared};
 
 /// Default zstd level (`--level`).
 pub const DEFAULT_LEVEL: i32 = 10;
@@ -342,7 +342,7 @@ impl Writer {
         if !self.archived.insert(rel.to_string()) {
             return; // never twice
         }
-        let abs = self.staging.join(rel.replace('/', "\\"));
+        let abs = self.staging.join(rel);
         let file = match open_shared(&abs) {
             Ok(f) => f,
             Err(e) => {
@@ -1055,8 +1055,16 @@ fn default_unpack_dir(file: &Path) -> PathBuf {
     file.parent().unwrap_or(Path::new(".")).join(stem)
 }
 
+/// Entry paths of one (single-part) archive file, in archive order, with `/`.
+pub fn entry_names(file: &Path) -> io::Result<Vec<String>> {
+    let mut ar = tar::Archive::new(zstd::Decoder::new(File::open(file)?)?);
+    ar.entries()?
+        .map(|e| Ok(e?.path()?.to_string_lossy().replace('\\', "/")))
+        .collect()
+}
+
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use crate::model::{MANIFEST_JSON, SUMMARY_TXT};
 
@@ -1071,19 +1079,8 @@ pub(crate) mod tests {
         ))
     }
 
-    pub(crate) fn entry_names(file: &Path) -> Vec<String> {
-        let dec = zstd::Decoder::new(File::open(file).unwrap()).unwrap();
-        let mut ar = tar::Archive::new(dec);
-        ar.entries()
-            .unwrap()
-            .map(|e| {
-                e.unwrap()
-                    .path()
-                    .unwrap()
-                    .to_string_lossy()
-                    .replace('\\', "/")
-            })
-            .collect()
+    fn entry_names(file: &Path) -> Vec<String> {
+        super::entry_names(file).unwrap()
     }
 
     /// Incompressible bytes.
@@ -1103,16 +1100,16 @@ pub(crate) mod tests {
     fn round_trip_with_order() {
         let root = scratch("rt");
         let staging = root.join("staging");
-        fs::create_dir_all(staging.join(r"events\raw")).unwrap();
+        fs::create_dir_all(staging.join("events/raw")).unwrap();
         fs::write(staging.join("aaa.txt"), b"first alphabetically").unwrap();
         fs::write(staging.join(MANIFEST_JSON), b"{\"tool\":\"crashlogs\"}").unwrap();
         fs::write(staging.join(SUMMARY_TXT), b"summary").unwrap();
         fs::write(staging.join(model::COLLECTOR_LOG), b"log").unwrap();
         let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
-        fs::write(staging.join(r"events\raw\System.evtx"), &big).unwrap();
+        fs::write(staging.join("events/raw/System.evtx"), &big).unwrap();
         let long = format!("{}/{}.txt", "d".repeat(80), "f".repeat(90));
-        fs::create_dir_all(staging.join(long.replace('/', "\\")).parent().unwrap()).unwrap();
-        fs::write(staging.join(long.replace('/', "\\")), b"long name").unwrap();
+        fs::create_dir_all(staging.join(&long).parent().unwrap()).unwrap();
+        fs::write(staging.join(&long), b"long name").unwrap();
 
         let dest = root.join(archive_file_name("MY PC", "20260101-000000"));
         assert!(dest.ends_with("crashlogs-MY_PC-20260101-000000.tar.zst"));
@@ -1133,12 +1130,9 @@ pub(crate) mod tests {
 
         let out = unpack(&dest, None).unwrap();
         assert_eq!(out, root.join("crashlogs-MY_PC-20260101-000000"));
-        assert_eq!(fs::read(out.join(r"events\raw\System.evtx")).unwrap(), big);
+        assert_eq!(fs::read(out.join("events/raw/System.evtx")).unwrap(), big);
         assert_eq!(fs::read(out.join(SUMMARY_TXT)).unwrap(), b"summary");
-        assert_eq!(
-            fs::read(out.join(long.replace('/', "\\"))).unwrap(),
-            b"long name"
-        );
+        assert_eq!(fs::read(out.join(&long)).unwrap(), b"long name");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1207,12 +1201,12 @@ pub(crate) mod tests {
         let mut expect = BTreeMap::new();
         for i in 0..6u64 {
             let data = noise(100_000, i + 1);
-            fs::write(staging.join(format!(r"d\f{i}.bin")), &data).unwrap();
+            fs::write(staging.join(format!("d/f{i}.bin")), &data).unwrap();
             expect.insert(format!("d/f{i}.bin"), data);
         }
         // Bigger than a part: stored as pieces.
         let huge = noise(600_000, 99);
-        fs::write(staging.join(r"d\huge.bin"), &huge).unwrap();
+        fs::write(staging.join("d/huge.bin"), &huge).unwrap();
         expect.insert("d/huge.bin".to_string(), huge);
         fs::write(staging.join(SUMMARY_TXT), b"summary").unwrap();
 
@@ -1254,11 +1248,7 @@ pub(crate) mod tests {
         assert_eq!(rep.parts, info.parts);
         assert_eq!(rep.joined, vec!["d/huge.bin".to_string()]);
         for (rel, data) in &expect {
-            assert_eq!(
-                &fs::read(rep.dir.join(rel.replace('/', "\\"))).unwrap(),
-                data,
-                "{rel}"
-            );
+            assert_eq!(&fs::read(rep.dir.join(rel)).unwrap(), data, "{rel}");
         }
         assert!(
             !walkdir::WalkDir::new(&rep.dir)
@@ -1314,7 +1304,7 @@ pub(crate) mod tests {
         let root = scratch("cap");
         let staging = root.join("staging");
         fs::create_dir_all(staging.join("big")).unwrap();
-        fs::write(staging.join(r"big\a.bin"), noise(200_000, 3)).unwrap();
+        fs::write(staging.join("big/a.bin"), noise(200_000, 3)).unwrap();
         fs::write(staging.join("small.json"), b"{}").unwrap();
         fs::write(staging.join(SUMMARY_TXT), b"s").unwrap();
         let dest = root.join("c.tar.zst");

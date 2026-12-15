@@ -14,10 +14,8 @@ test = false
 
 # Windows only: on other platforms the library is empty and the binary only says so, so that
 # `cargo clippy/test --workspace` still work there (for crashlogs-core / crashlogs-report).
-[dependencies]
-crashlogs-core.workspace = true
-
 [target.'cfg(windows)'.dependencies]
+crashlogs-core.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 evtx.workspace = true

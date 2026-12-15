@@ -57,7 +57,7 @@ that the tool:
    plus staging/archive info), seal staging, append SUMMARY.txt, summary.json, manifest.json,
    collector.log as the LAST entries, finish, rename `.partial`, delete staging and scratch, print
    the path(s), open Explorer with the file selected.
-7. Stability test (`src/stress.rs`; live only, not with `--lite` (unless `--stress-minutes` is given), offline/WinRE or on battery;
+7. Stability test (`crates/collector/src/stress.rs`; live only, not with `--lite` (unless `--stress-minutes` is given), offline/WinRE or on battery;
    `--stress-minutes N`, default 5, 0 = off): only after the archive is finished and synced.
    Phases 45/25/30 %: memory (CPUs-1 threads, ~70 % of the available RAM, moving inversions /
    random XOR / block copy), mixed (integer hash chain + FMA matrix kernel vs single-threaded
@@ -72,7 +72,7 @@ that the tool:
 
 ### User interface
 
-`src/ui/`: every progress report is a `ui::UiEvent` (run started, collectors planned/started/
+`crates/collector/src/ui/`: every progress report is a `ui::UiEvent` (run started, collectors planned/started/
 done, activity, log line, archive done/failed, stress planned/progress/phase done/done, run
 finished) sent with `ui::emit`; `outln!`/`out!`/`errln!` go through the same layer. Two sinks:
 
@@ -188,7 +188,7 @@ system/
                             DiskDrive, PhysicalDisk, StorageReliabilityCounter, Volume,
                             PnPEntity (problem devices), ReliabilityRecords, OperatingSystem,
                             ComputerSystem, ThermalZone (best effort)
-  sensors.csv               background sampler (main.rs, src/sensors.rs), one row every 2 s while
+  sensors.csv               background sampler (app.rs, crates/collector/src/sensors.rs), one row every 2 s while
                             collectors run: PDH CPU utility/performance/frequency (effective MHz),
                             ACPI thermal zones, CallNtPowerInformation MHz, memory/commit
   sensors_summary.json      min/max/avg of the above, implausible thermal zones marked
@@ -292,32 +292,49 @@ Each check prints `OK / WARN / BAD / UNKNOWN` plus one or two lines of evidence:
 ## Code layout
 
 ```
-Cargo.toml, build.rs (manifest), .cargo/config.toml (crt-static)
-src/main.rs           CLI, banner, orchestration, final prompt
-src/ctx.rs            Ctx { staging, days, flags, log }, helpers: run_cmd_with_timeout,
-                      copy_capped, write_json, powershell_json
-src/runner.rs         Collector trait, queue runner (longest expected first, --jobs cap),
-                      catch_unwind, hand-off of finished collectors, manifest entries
-src/archive.rs        streaming tar.zst writer thread (parts, size cap, fallback) + unpack
-src/collectors/eventlog.rs   EvtExportLog + key events
-src/collectors/files.rs      dumps, WER, LiveKernelReports, setupapi/CBS/dism logs
-src/collectors/sysinfo.rs    commands, CIM queries, registry exports (live + offline hives)
-src/collectors/boot.rs       Srt logs, bcdedit, reagentc, ntbtlog, Panther
-src/collectors/smart.rs      native SMART / NVMe health per physical disk (IOCTLs)
-src/target.rs                Live vs Offline{root}, WinPE detection, drive scan
-src/collectors/smbios.rs     SMBIOS memory (type 0/1/2/17 parser)
-src/collectors/hwinfo.rs     HWiNFO CSV pickup + summary
-src/sensors.rs               background Sampler (PDH/powrprof loaded at run time, never needed to start)
-src/analysis.rs              checks → SUMMARY.txt / summary.json (pure functions, unit-tested)
-src/stress.rs                stability test after the archive (+ `crashlogs stress`)
-src/ui/mod.rs                UiEvent, console sink, mode selection, cancel requests
-src/ui/state.rs              GuiState reducer (pure, unit-tested)
-src/ui/gui.rs                the Win32/GDI progress window; demo.rs, png.rs (--gui-demo)
+Cargo.toml                   workspace; every dependency version lives here
+.cargo/config.toml           crt-static for the MSVC targets
+crates/core/                 crashlogs-core: cross-platform library
+  src/model.rs               archive paths + JSON schemas (the collector/analysis contract)
+  src/archive.rs             streaming tar.zst writer thread (parts, size cap, fallback) + unpack
+  src/analysis.rs            checks → SUMMARY.txt / summary.json (pure functions, unit-tested)
+  src/report/                deep analysis → REPORT.md / report.json (crashlogs-report)
+  src/formats/               data models + parsers of collected files: smbios, hwinfo, srt
+                             (SrtTrail), stress (-stress.txt), sensors (sampler summary)
+  src/target.rs              Target / Detection types (recorded in the manifest)
+  src/text.rs                decode_text (UTF-16/UTF-8/OEM), human_bytes, open_shared
+crates/collector/            crashlogs.exe: Windows only (`#![cfg(windows)]` lib, stub bin elsewhere)
+  build.rs                   requireAdministrator manifest
+  src/main.rs, src/app.rs    CLI, banner, orchestration, final prompt
+  src/ctx.rs                 Ctx { staging, days, flags, log }, helpers: run_cmd_with_timeout,
+                             copy_capped, write_json, powershell_json
+  src/runner.rs              Collector trait, queue runner (longest expected first, --jobs cap),
+                             catch_unwind, hand-off of finished collectors, manifest entries
+  src/analysis.rs            runs core's analysis at the end of a collection
+  src/collectors/eventlog.rs EvtExportLog + key events
+  src/collectors/files.rs    dumps, WER, LiveKernelReports, setupapi/CBS/dism logs
+  src/collectors/sysinfo.rs  commands, CIM queries, registry exports (live + offline hives)
+  src/collectors/boot.rs     Srt logs, bcdedit, reagentc, ntbtlog, Panther
+  src/collectors/smart.rs    native SMART / NVMe health per physical disk (IOCTLs)
+  src/collectors/smbios.rs   SMBIOS table read (parser in core)
+  src/collectors/hwinfo.rs   HWiNFO CSV pickup (parser in core)
+  src/target.rs              WinPE detection, drive scan, output/staging choice
+  src/sensors.rs             background Sampler (PDH/powrprof loaded at run time, never needed to start)
+  src/stress.rs              stability test after the archive (+ `crashlogs stress`)
+  src/ui/mod.rs              UiEvent, console sink, mode selection, cancel requests
+  src/ui/state.rs            GuiState reducer (pure, unit-tested)
+  src/ui/gui.rs              the Win32/GDI progress window; demo.rs, png.rs (--gui-demo)
+crates/report/               crashlogs-report: thin CLI over core's report (any platform)
 ```
 
-Dependencies: `windows` (Win32_System_EventLog, Win32_Foundation, Win32_Security,
-Win32_UI_Shell, Win32_System_Registry, …), `windows-registry`, `evtx`, `tar`, `zstd` (feature `zstdmt`), `clap`, `serde`,
-`serde_json`, `jiff` or `chrono`, `anyhow`, `walkdir`. Build dep `embed-manifest`.
+Dependencies (all declared once in the root `[workspace.dependencies]`, used with
+`.workspace = true`): `windows` (Win32_System_EventLog, Win32_Foundation, Win32_Security,
+Win32_UI_Shell, Win32_System_Registry, …), `windows-registry`, `evtx`, `tar`, `zstd` (feature
+`zstdmt`), `clap`, `serde`, `serde_json`, `jiff`, `anyhow`, `walkdir`. Build dep `embed-manifest`.
+
+Checking the Windows side from Linux (type-check only; zstd's C sources need the Windows SDK to
+compile, so take the host's libzstd via pkg-config, which `check`/`clippy` never link):
+`ZSTD_SYS_USE_PKG_CONFIG=1 PKG_CONFIG_ALLOW_CROSS=1 cargo clippy --target x86_64-pc-windows-msvc --workspace --all-targets`.
 
 ## Execution with subagents
 

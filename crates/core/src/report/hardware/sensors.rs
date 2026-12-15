@@ -14,10 +14,10 @@ use serde_json::json;
 use super::Out;
 use super::platform::{CpuClass, Platform};
 use super::util::{cut, fmt_ts, num, parse_time, split_csv, table};
-use crate::collectors::hwinfo::{HwinfoSummary, decode_cp1252, is_hwinfo_header};
+use crate::formats::hwinfo::{HwinfoSummary, decode_cp1252, is_hwinfo_header};
+use crate::formats::sensors::SamplerSummary;
 use crate::model::{HWINFO_DIR, HWINFO_SUMMARY_JSON, SENSORS_CSV, SENSORS_SUMMARY_JSON};
 use crate::report::{Archive, Finding, Severity, TimelineEvent};
-use crate::sensors::SamplerSummary;
 
 /// Bytes of one HWiNFO log parsed (the collector copies at most the last 64 MB).
 const MAX_LOG_BYTES: u64 = 80 << 20;

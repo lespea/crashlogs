@@ -3,6 +3,7 @@ name = "crashlogs-report"
 version.workspace = true
 edition.workspace = true
 description = "Analyses a crashlogs archive and writes REPORT.md (any platform)"
+build = "build.rs"
 
 [[bin]]
 name = "crashlogs-report"
@@ -12,3 +13,6 @@ test = false
 [dependencies]
 crashlogs-core.workspace = true
 clap.workspace = true
+
+[build-dependencies]
+embed-manifest.workspace = true

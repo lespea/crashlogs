@@ -62,7 +62,7 @@ impl<'a> Inputs<'a> {
         let services: Vec<ServiceEntry> = a.json(SERVICES_JSON).unwrap_or_default();
         let driverquery = a
             .read_capped(DRIVERQUERY_CSV, TEXT_CAP)
-            .map(|b| parse_driverquery(&crate::ctx::decode_text(&b)))
+            .map(|b| parse_driverquery(&crate::text::decode_text(&b)))
             .unwrap_or_default();
         let packages = text(a, PNPUTIL_DRIVERS_TXT)
             .map(|t| parse_pnputil_drivers(&t))
@@ -123,7 +123,7 @@ impl<'a> Inputs<'a> {
 /// Whole text file (decoded), at most [`TEXT_CAP`] bytes.
 pub fn text(a: &Archive, rel: &str) -> Option<String> {
     a.read_capped(rel, TEXT_CAP)
-        .map(|b| crate::ctx::decode_text(&b))
+        .map(|b| crate::text::decode_text(&b))
 }
 
 /// UTC offset in minutes: Win32_OperatingSystem.CurrentTimeZone, else systeminfo's

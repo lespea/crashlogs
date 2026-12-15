@@ -992,7 +992,7 @@ mod tests {
             ignore_cap: true,
         });
         let info = writer.finish().unwrap();
-        let names = crate::archive::tests::entry_names(&info.path);
+        let names = crate::archive::entry_names(&info.path).unwrap();
         let pos = |n: &str| {
             names
                 .iter()

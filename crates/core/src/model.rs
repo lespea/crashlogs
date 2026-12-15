@@ -99,7 +99,7 @@ fn glob_match(pat: &str, s: &str) -> bool {
 // ---------------------------------------------------------------------------------------------
 
 /// contract: collectors/stress_prev.rs. Copies of the `crashlogs-*-stress.txt` files that
-/// earlier runs left in the output locations (format: see `crate::stress`), newest 5 by
+/// earlier runs left in the output locations (format: see `crate::formats::stress`), newest 5 by
 /// modification time, each <= 1 MiB (head), under their original file names.
 pub const STRESS_DIR: &str = "stress";
 /// contract: collectors/stress_prev.rs. JSON array of the file names copied into

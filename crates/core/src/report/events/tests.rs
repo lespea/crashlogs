@@ -848,23 +848,19 @@ fn timeline_is_capped() {
     assert!(tl.iter().all(|e| e.kind == "GPU"));
 }
 
-/// Parses a real .evtx exported from this machine (not stored anywhere): records are read and
-/// a damaged copy never panics.
+/// Parses a real .evtx (`CRASHLOGS_TEST_EVTX=<path>`; skipped when unset, none is stored in
+/// the repo): records are read and a damaged copy never panics. On Windows, e.g.
+/// `wevtutil epl System %TEMP%\System.evtx`.
 #[test]
 fn real_exported_evtx_parses() {
+    let Some(src) = std::env::var_os("CRASHLOGS_TEST_EVTX") else {
+        return;
+    };
     let ta = TempArchive::new("events-real");
     let dst = ta.0.join("events").join("raw");
     std::fs::create_dir_all(&dst).unwrap();
     let file = dst.join("System.evtx");
-    if crate::collectors::eventlog::export_channel(
-        "System",
-        &crate::ctx::Since::new(3).xpath(),
-        &file,
-    )
-    .is_err()
-    {
-        return; // no event log service (e.g. CI container)
-    }
+    std::fs::copy(&src, &file).unwrap();
     let good = std::fs::read(&file).unwrap();
     // Damaged copy: zero a stretch in the middle of the first chunk.
     let mut bad = good.clone();

@@ -6,8 +6,23 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use crashlogs::report::{self, Severity};
-use crashlogs::{errln, outln};
+use crashlogs_core::report::{self, Severity};
+
+/// `println!` that ignores write errors (a closed pipe must not panic the report).
+macro_rules! outln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout().lock(), $($arg)*);
+    }};
+}
+
+/// `eprintln!` that ignores write errors.
+macro_rules! errln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+    }};
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -32,7 +47,7 @@ fn main() -> ExitCode {
         args.input.clone()
     } else {
         outln!("Unpacking {} ...", args.input.display());
-        match crashlogs::archive::unpack(&args.input, args.dir.as_deref()) {
+        match crashlogs_core::archive::unpack(&args.input, args.dir.as_deref()) {
             Ok(d) => d,
             Err(e) => {
                 errln!("ERROR: cannot unpack {}: {e:#}", args.input.display());

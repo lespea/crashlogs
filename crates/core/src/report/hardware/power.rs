@@ -477,7 +477,7 @@ fn files(a: &Archive, out: &mut Out, md: &mut String) {
     }
     if let Some(h) = a
         .read_capped(BATTERY, 32 << 20)
-        .map(|b| crate::ctx::decode_text(&b))
+        .map(|b| crate::text::decode_text(&b))
     {
         let b = battery(&html_blocks(&h));
         lines.push(format!(
@@ -511,7 +511,7 @@ fn files(a: &Archive, out: &mut Out, md: &mut String) {
     }
     if let Some(h) = a
         .read_capped(ENERGY, 32 << 20)
-        .map(|b| crate::ctx::decode_text(&b))
+        .map(|b| crate::text::decode_text(&b))
     {
         let items = energy_items(&html_blocks(&h));
         let errs = items.iter().filter(|i| i.level == "error").count();
@@ -558,7 +558,7 @@ fn files(a: &Archive, out: &mut Out, md: &mut String) {
     }
     if let Some(h) = a
         .read_capped(SLEEPSTUDY, 64 << 20)
-        .map(|b| crate::ctx::decode_text(&b))
+        .map(|b| crate::text::decode_text(&b))
     {
         let blocks = html_blocks(&h);
         let text_l: String = blocks

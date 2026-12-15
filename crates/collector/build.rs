@@ -1,11 +1,9 @@
-//! Embeds the application manifests (MSVC linker, one per binary):
-//! - `crashlogs`: `requireAdministrator` so a double-click triggers the UAC prompt,
-//! - `crashlogs-report`: `asInvoker` (analysing an archive needs no admin rights),
-//! - both: supportedOS Windows 10/11 (one GUID covers both), long path aware, UTF-8 active
-//!   code page.
+//! Embeds the application manifest of `crashlogs.exe` (MSVC linker): `requireAdministrator`
+//! so a double-click triggers the UAC prompt, supportedOS Windows 10/11 (one GUID covers
+//! both), long path aware, UTF-8 active code page. (`crashlogs-report.exe` has its own.)
 //!
-//! `embed_manifest()` would apply one manifest to every binary, so the XML is written here
-//! and linked per binary with `cargo:rustc-link-arg-bin`.
+//! The XML is written here and linked with `cargo:rustc-link-arg-bin`, so the test harness
+//! (`cargo test`) does not get the admin manifest.
 //!
 //! Set `CRASHLOGS_NO_MANIFEST=1` at build time to skip the admin manifest of `crashlogs`.
 //! Such a build runs as invoker (no UAC prompt), which is only meant for testing from a
@@ -33,33 +31,27 @@ fn main() {
         );
     }
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR is set by cargo"));
-    for (bin, level) in [
-        (
-            "crashlogs",
-            if no_admin {
-                ExecutionLevel::AsInvoker
-            } else {
-                ExecutionLevel::RequireAdministrator
-            },
-        ),
-        ("crashlogs-report", ExecutionLevel::AsInvoker),
-    ] {
-        let manifest = new_manifest(bin)
-            // No comctl32 v6: a side-by-side dependency is one more thing that could stop the
-            // exe from starting on a stripped-down WinPE.
-            .remove_dependency("Microsoft.Windows.Common-Controls")
-            .supported_os(SupportedOS::Windows10..=SupportedOS::Windows10)
-            .long_path_aware(Setting::Enabled)
-            .active_code_page(ActiveCodePage::Utf8)
-            .requested_execution_level(level);
-        let path = out.join(format!("{bin}.manifest.xml"));
-        // A build script has no better way to report a fatal error than panicking.
-        std::fs::write(&path, manifest.to_string()).expect("writing the manifest");
-        println!("cargo:rustc-link-arg-bin={bin}=/MANIFEST:EMBED");
-        println!(
-            "cargo:rustc-link-arg-bin={bin}=/MANIFESTINPUT:{}",
-            path.display()
-        );
-        println!("cargo:rustc-link-arg-bin={bin}=/MANIFESTUAC:NO");
-    }
+    let bin = "crashlogs";
+    let level = if no_admin {
+        ExecutionLevel::AsInvoker
+    } else {
+        ExecutionLevel::RequireAdministrator
+    };
+    let manifest = new_manifest(bin)
+        // No comctl32 v6: a side-by-side dependency is one more thing that could stop the
+        // exe from starting on a stripped-down WinPE.
+        .remove_dependency("Microsoft.Windows.Common-Controls")
+        .supported_os(SupportedOS::Windows10..=SupportedOS::Windows10)
+        .long_path_aware(Setting::Enabled)
+        .active_code_page(ActiveCodePage::Utf8)
+        .requested_execution_level(level);
+    let path = out.join(format!("{bin}.manifest.xml"));
+    // A build script has no better way to report a fatal error than panicking.
+    std::fs::write(&path, manifest.to_string()).expect("writing the manifest");
+    println!("cargo:rustc-link-arg-bin={bin}=/MANIFEST:EMBED");
+    println!(
+        "cargo:rustc-link-arg-bin={bin}=/MANIFESTINPUT:{}",
+        path.display()
+    );
+    println!("cargo:rustc-link-arg-bin={bin}=/MANIFESTUAC:NO");
 }

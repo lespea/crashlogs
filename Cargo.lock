@@ -166,7 +166,22 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "crashlogs-core",
  "embed-manifest",
+ "evtx",
+ "jiff 1.1.1",
+ "serde",
+ "serde_json",
+ "walkdir",
+ "windows",
+ "windows-registry",
+]
+
+[[package]]
+name = "crashlogs-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
  "evtx",
  "jiff 1.1.1",
  "serde",
@@ -174,8 +189,16 @@ dependencies = [
  "tar",
  "walkdir",
  "windows",
- "windows-registry",
  "zstd",
+]
+
+[[package]]
+name = "crashlogs-report"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "crashlogs-core",
+ "embed-manifest",
 ]
 
 [[package]]

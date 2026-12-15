@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use super::Out;
 use super::inputs::{Inputs, text};
 use super::util::{Civil, cell, file_name};
-use crate::collectors::boot::SrtTrail;
+use crate::formats::srt::SrtTrail;
 use crate::model::{
     BCDEDIT_ENUM_ALL_TXT, NTBTLOG_TXT, REAGENT_XML, REAGENTC_INFO_TXT, SRT_SESSIONS_JSON,
 };

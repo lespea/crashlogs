@@ -187,7 +187,7 @@ fn analyze(a: &Archive) -> SectionReport {
                 continue;
             }
             if let Some(b) = a.read_capped(rel, WER_REPORT_CAP)
-                && let Some(r) = wer::parse(rel, &crate::ctx::decode_text(&b))
+                && let Some(r) = wer::parse(rel, &crate::text::decode_text(&b))
             {
                 c.wer.push(r);
             }

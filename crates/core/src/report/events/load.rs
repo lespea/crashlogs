@@ -19,6 +19,7 @@ use jiff::Timestamp;
 use serde_json::Value;
 
 use super::classify::{self, Kind};
+use crate::formats::PARSER_STACK_BYTES;
 use crate::report::Archive;
 
 /// Newest events kept per (provider, event id).
@@ -33,8 +34,6 @@ const MAX_VALUE_CHARS: usize = 400;
 const MAX_FIELDS: usize = 64;
 /// Max nesting walked in EventData/UserData.
 const MAX_DEPTH: usize = 8;
-/// Stack of a parser thread (the `evtx` crate can recurse deeply on corrupt input).
-const PARSER_STACK_BYTES: usize = crate::collectors::eventlog::PARSER_STACK_BYTES;
 /// Parallel parser threads at most.
 const MAX_WORKERS: usize = 4;
 /// key_events.jsonl lines longer than this are skipped.
