@@ -1,0 +1,32 @@
+[package]
+name = "crashlogs"
+version.workspace = true
+edition.workspace = true
+description = "Collects Windows crash evidence and system state into one .tar.zst file"
+build = "build.rs"
+
+[[bin]]
+name = "crashlogs"
+path = "src/main.rs"
+# The bin's test harness would get the requireAdministrator manifest too and then fail to
+# start from a non-elevated `cargo test` (os error 740). All tests live in the library.
+test = false
+
+# Windows only: on other platforms the library is empty and the binary only says so, so that
+# `cargo clippy/test --workspace` still work there (for crashlogs-core / crashlogs-report).
+[dependencies]
+crashlogs-core.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+anyhow.workspace = true
+clap.workspace = true
+evtx.workspace = true
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+walkdir.workspace = true
+windows.workspace = true
+windows-registry.workspace = true
+
+[build-dependencies]
+embed-manifest.workspace = true

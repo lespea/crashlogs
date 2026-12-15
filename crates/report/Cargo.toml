@@ -1,0 +1,14 @@
+[package]
+name = "crashlogs-report"
+version.workspace = true
+edition.workspace = true
+description = "Analyses a crashlogs archive and writes REPORT.md (any platform)"
+
+[[bin]]
+name = "crashlogs-report"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+crashlogs-core.workspace = true
+clap.workspace = true

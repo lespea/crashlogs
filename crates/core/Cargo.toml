@@ -1,0 +1,19 @@
+[package]
+name = "crashlogs-core"
+version.workspace = true
+edition.workspace = true
+description = "Cross-platform part of crashlogs: archive format, data model, parsers, analysis and REPORT.md"
+
+[dependencies]
+anyhow.workspace = true
+evtx.workspace = true
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tar.workspace = true
+walkdir.workspace = true
+zstd.workspace = true
+
+# Text decoding with the OEM code page and share-mode opens; a portable fallback elsewhere.
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
